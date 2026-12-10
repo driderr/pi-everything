@@ -6688,6 +6688,13 @@ export default function (pi: ExtensionAPI) {
       if (gone.length) notSearched.push({ n: gone.length, label: "indexed but no longer on disk", names: gone.map((f) => f.abs) });
       if (unreadable.length) notSearched.push({ n: unreadable.length, label: "could not be read (locked or access denied)", names: unreadable.map((f) => f.abs) });
       if (binaries.length) notSearched.push({ n: binaries.length, label: "binary", names: [] });
+      const dirRows = files.filter((f) => f.status === "dir").length;
+      // Round 226: the skip note's denominator is FILE candidates (folder rows excluded), and it is
+      // printed IN the note because a COMPLETED zero-match scan carries no coverage note - that note
+      // fires only when the scan stopped early (neverRead > 0) - so this marker was the only number
+      // in the answer, and "20 candidate files NOT searched" read as "the candidate set was 20 files"
+      // (measured 2026-12-10 through the deployed tool: 20 skipped of 1,668 file candidates under the
+      // gentle-pi package, misread as the whole candidate set).
       if (notSearched.length) {
         const totalSkipped = notSearched.reduce((a, s) => a + s.n, 0);
         const parts = notSearched.map((s) => {
@@ -6697,7 +6704,7 @@ export default function (pi: ExtensionAPI) {
           return `${s.n} ${s.label}${named}`;
         });
         suffixes.push(
-          `[everything_grep: ${totalSkipped} candidate file${totalSkipped === 1 ? "" : "s"} NOT searched - ${parts.join("; ")}. `
+          `[everything_grep: ${totalSkipped} of ${files.length - dirRows} candidate file${totalSkipped === 1 ? "" : "s"} NOT searched - ${parts.join("; ")}. `
             + `The counts above exclude them; search those files directly if they matter.]`,
         );
       }
@@ -6724,7 +6731,6 @@ export default function (pi: ExtensionAPI) {
       // and 133 quote it), so only the answers that were wrong change.
       const neverRead = files.filter((f) => f.status === "unscanned").length;
       const searchedCount = files.filter((f) => f.status === "ok").length;
-      const dirRows = files.filter((f) => f.status === "dir").length;
       if (neverRead > 0 && !budgetStopped) {
         suffixes.push(
           `[everything_grep: the counts above cover ${searchedCount} of ` +
