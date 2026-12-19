@@ -19,7 +19,9 @@
  *     ("size descending") silently turns the direction into a second search
  *     term and returns no results. We always pass an explicit direction.
  *   - -n N fetches N items; pagination = fetch offset+limit, slice locally.
- *   - -get-result-count returns the total match count (unaffected by -n).
+ *   - `-n` bounds BOTH metadata replies: measured on C:\\tmp\\esq82-fix, `-argv -n 1|5|500 -get-result-count ext:png`
+ *     answered 1, 5, 500 against 68,333 with no `-n`, and `-n 0` returned the 2^64-1 sentinel. Every metadata
+ *     call here passes no `-n`, so its count is the query's total; never combine `-n` with one.
  *   - -get-total-size returns 2^64-1 for zero-result queries (1.5 beta bug) —
  *     guarded in totalSizeOf(): the sentinel string is reported as 0.
  *   - -export-tsv requires 1.5-era es.exe; on exit code 6 (unknown switch)
@@ -235,7 +237,8 @@ export function linkTargetLeg(
   }
   const raw = leg === null ? "" : leg.stdout.toString("utf-8").trim();
   const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
-  if (leg !== null && Number.isFinite(n)) {
+  const clean = leg !== null && !leg.timedOut && !leg.aborted && !leg.spawnError && leg.code === 0;
+  if (clean && Number.isFinite(n)) {
     return {
       bytes: n,
       part: ` The target's own total from the index: ${fmtBytes(n)} ` +
@@ -247,14 +250,18 @@ export function linkTargetLeg(
     : leg.timedOut
       ? `es.exe did not answer about it within the ` +
         `${Math.round((leg.timeoutMs ?? ES_TIMEOUT_MS) / 1000)}s this call allows`
-      : leg.spawnError
-        ? `es.exe could not be started for it (` +
-          `${(leg.spawnError as NodeJS.ErrnoException).code ?? leg.spawnError.message})`
-        : leg.code !== 0
-          // es.exe's own words, clamped: this is the shape where the target simply is not in the index.
-          ? `es.exe refused it: ` +
-            `${leg.stderr.toString("utf-8").trim().replace(/\s+/g, " ").slice(0, 160)}`
-          : `Everything returned ${raw ? `"${raw}"` : "nothing"} for "${linkTarget}"`;
+      : leg.aborted
+        ? leg.aborted === "beforeStart"
+          ? "the call was cancelled before es.exe was started (Cancelled by the caller)"
+          : "the call was cancelled while es.exe was running (Cancelled by the caller)"
+        : leg.spawnError
+          ? `es.exe could not be started for it (` +
+            `${(leg.spawnError as NodeJS.ErrnoException).code ?? leg.spawnError.message})`
+          : leg.code !== 0
+            // es.exe's own words, clamped: this is the shape where the target simply is not in the index.
+            ? `es.exe refused it: ` +
+              `${leg.stderr.toString("utf-8").trim().replace(/\s+/g, " ").slice(0, 160)}`
+            : `Everything returned ${raw ? `"${raw}"` : "nothing"} for "${linkTarget}"`;
   return {
     bytes: null,
     part: ` The target's own size did not answer - ${why} - so the total above describes the link ` +
@@ -368,6 +375,15 @@ function capAnswerNote(note: string): string {
 function capNotesTotal(notes: string): string {
   if (byteLen(notes) <= MAX_NOTES_TOTAL_BYTES) return notes;
   return `${headBytes(notes, MAX_NOTES_TOTAL_BYTES)}… [notes cut at ${MAX_NOTES_TOTAL_BYTES.toLocaleString("en-US")} of ${byteLen(notes).toLocaleString("en-US")} bytes so the answer itself stayed inside its ${MAX_OUTPUT_BYTES.toLocaleString("en-US")}-byte ceiling]`; // round 155 F-4: also used on count/zero sets, which have no rows; round 180 F-5: the tail no longer cites a row SHARE those shapes never implemented
+}
+
+/** Cap notes to a caller-supplied byte budget, counting the disclosure suffix inside it. */
+export function capNotesToBudget(notes: string, budget: number): string {
+  if (budget <= 0) return "";
+  if (byteLen(notes) <= budget) return notes;
+  const suffix = `… [notes cut at ${budget.toLocaleString("en-US")} of ${byteLen(notes).toLocaleString("en-US")} bytes so the first line of the answer could print inside its ${MAX_OUTPUT_BYTES.toLocaleString("en-US")}-byte ceiling]`;
+  if (byteLen(suffix) >= budget) return headBytes(suffix, budget);
+  return `${headBytes(notes, budget - byteLen(suffix))}${suffix}`;
 }
 
 /** The refusal behind `MAX_PARAM_BYTES`. It names the number the caller broke and why the number is there,
@@ -723,8 +739,12 @@ function runEs(
       });
       return;
     }
-    const cmdBytes = commandLineBytes(args);
     const cmdLimit = WIN_CMD_LIMIT_BYTES - CMD_PATH_RESERVE_BYTES;
+    const baseBytes = commandLineBytes(args);
+    // Count the `-argv` prefix when the gate will prepend it, without probing an argument set that
+    // already exceeds the ceiling on its own. The prefix is six bytes: five for the flag plus its separator.
+    const useArgv = baseBytes <= cmdLimit && args[0] !== "-version" && esSupportsArgv();
+    const cmdBytes = useArgv ? commandLineBytes(["-argv", ...args]) : baseBytes;
     if (cmdBytes > cmdLimit) {
       const err = new Error(`command line of ${cmdBytes} bytes refuses to start`);
       resolve({
@@ -772,7 +792,7 @@ function runEs(
       // is the probe that decides whether `-argv` may be sent at all.
       child = spawn(
         "es.exe",
-        args[0] === "-version" || !esSupportsArgv() ? args : ["-argv", ...args],
+        useArgv ? ["-argv", ...args] : args,
         { windowsHide: true },
       );
     } catch (err) {
@@ -949,8 +969,9 @@ function scanTermOf(text: string): string | null {
  *  with `ww:` or `case:` burned the full 15 s count leash where `*` refuses in 7 ms. Ten `no-` twins were
  *  measured the same way (`no-ww:`, `no-case:`, `no-prefix:`, `no-suffix:`, `no-start-with:`,
  *  `no-end-with:`, `no-soundex:`, `no-ignore-punctuation:`, `no-wildcards:`, `no-diacritics:`), so the twin
- *  rides the same `(no-)?`. NOT admitted, with their measured empty counts: `whole:` = 0 and `wfn:` = 0,
- *  `separator:` = 0, `unescape:` = 0, `lastsegment:` = 0, `hasslash:` = 0 (a 0-row term restricts HARD, so
+ *  rides the same `(no-)?`. NOT admitted, with their measured empty counts: `whole:` = 31 and `wfn:` = 31
+ *  (re-driven 2026-12-19; both still restrict HARD, though no longer to 0 rows), `separator:` = 0,
+ *  `unescape:` = 0, `lastsegment:` = 0, `hasslash:` = 0 (a 0-row term restricts HARD, so
  *  it stays narrowing), `folder:` = 739,909, `file:` = 3,041,143, `child:` = `childname:` = 529,112,
  *  `ext:` = 247,254, `size:` = 3,430,664, `parent:` = 4. */
 function wholeIndexTerm(text: string): boolean {
@@ -983,20 +1004,17 @@ function topLevelAlternatives(text: string): string[] {
   let depth = 0;
   let inQuote = false;
   let start = 0;
+  const spans = regexValueSpans(text);
+  let sp = 0;
   for (let i = 0; i < text.length; i++) {
+    while (sp < spans.length && i >= spans[sp].end) sp++;
+    if (sp < spans.length && i >= spans[sp].start && i < spans[sp].end) continue;
     const ch = text[i];
-    if (ch === "\\") {
-      i++;
-      continue;
-    }
-    if (inQuote) {
-      if (ch === '"') inQuote = false;
-      continue;
-    }
     if (ch === '"') {
-      inQuote = true;
+      inQuote = !inQuote;
       continue;
     }
+    if (inQuote) continue;
     if (ch === "<") {
       depth++;
       continue;
@@ -2301,6 +2319,35 @@ export function csvLineToTabs(line: string): string {
   return out.join("\t");
 }
 
+/** Split a CSV export into records, keeping a newline that sits inside a quoted field. */
+export function csvRecords(text: string): string[] {
+  const rows: string[] = [];
+  let cur = "";
+  let inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      cur += ch;
+      if (inQ && text[i + 1] === '"') {
+        cur += text[i + 1];
+        i++;
+      } else {
+        inQ = !inQ;
+      }
+      continue;
+    }
+    if (!inQ && (ch === "\n" || ch === "\r")) {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      rows.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  rows.push(cur);
+  return rows;
+}
+
 // ---------------------------------------------------------------------------
 // Regex dialect guard — JavaScript RegExp vs ripgrep (pi's builtin grep engine)
 // ---------------------------------------------------------------------------
@@ -2528,6 +2575,98 @@ export function patternNeedsUnicode(pattern: string): boolean {
     i++;
   }
   return false;
+}
+
+/** Refuse the textbook catastrophic-backtracking shape: a quantified group whose own body also
+ *  carries a repeating quantifier (`(a+)+`, `(a*)*`, `(a+){2,}`). JS RegExp is synchronous and cannot
+ *  be interrupted mid-line, so this pre-compile structural guard closes the measured hazard; an
+ *  ambiguous alternation such as `(a|aa)+` remains the documented residual risk. */
+export function patternRedosReject(pattern: string): string | null {
+  const stack: Array<{ hasQuantifier: boolean }> = [{ hasQuantifier: false }];
+  let justClosedQuantifiedBody = false;
+  let i = 0;
+  const reject = () => `Invalid pattern: ${pattern} — nested quantifiers (a quantified group whose body also repeats) can backtrack catastrophically; simplify the expression by removing one quantifier or replacing the inner repeat with a character class.`;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      justClosedQuantifiedBody = false;
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      justClosedQuantifiedBody = false;
+      const end = classEndIndex(pattern, i);
+      i = end === -1 ? pattern.length : end + 1;
+      continue;
+    }
+    if (ch === "(") {
+      justClosedQuantifiedBody = false;
+      stack.push({ hasQuantifier: false });
+      i++;
+      // `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!` and `(?<name>` use `?` as group syntax, not a quantifier.
+      if (pattern[i] === "?") i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (stack.length > 1) {
+        const closed = stack.pop()!;
+        const parent = stack[stack.length - 1];
+        if (closed.hasQuantifier) {
+          parent.hasQuantifier = true;
+          justClosedQuantifiedBody = true;
+        } else {
+          justClosedQuantifiedBody = false;
+        }
+      } else {
+        justClosedQuantifiedBody = false;
+      }
+      i++;
+      continue;
+    }
+    let qLen = 0;
+    let dangerous = false;
+    let repeats = false;
+    if (ch === "*" || ch === "+") {
+      qLen = 1;
+      dangerous = true;
+      repeats = true;
+    } else if (ch === "?") {
+      qLen = 1;
+      repeats = true;
+    } else if (ch === "{") {
+      let j = i + 1;
+      let digitsBefore = 0;
+      while (j < pattern.length && pattern[j] >= "0" && pattern[j] <= "9") { j++; digitsBefore++; }
+      let hasComma = false;
+      let digitsAfter = 0;
+      if (pattern[j] === ",") {
+        hasComma = true;
+        j++;
+        while (j < pattern.length && pattern[j] >= "0" && pattern[j] <= "9") { j++; digitsAfter++; }
+      }
+      if ((digitsBefore > 0 || (hasComma && digitsAfter > 0)) && pattern[j] === "}") {
+        const body = pattern.slice(i + 1, j);
+        const parts = body.split(",");
+        const maxPart = parts.length > 1 ? parts[1] : "";
+        const max = maxPart === "" ? undefined : Number(maxPart);
+        const unbounded = parts.length > 1 && maxPart === "";
+        const fixedOne = parts.length === 1 && Number(parts[0]) <= 1;
+        dangerous = unbounded || (max !== undefined && max > 1);
+        repeats = !fixedOne;
+        qLen = j - i + 1;
+      }
+    }
+    if (qLen > 0) {
+      if (justClosedQuantifiedBody && dangerous) return reject();
+      if (repeats) stack[stack.length - 1].hasQuantifier = true;
+      justClosedQuantifiedBody = false;
+      i += qLen;
+      continue;
+    }
+    justClosedQuantifiedBody = false;
+    i++;
+  }
+  return null;
 }
 
 /** True when the pattern compiles WITHOUT the u flag it was given: that flag comes from
@@ -2959,7 +3098,7 @@ async function fetchEsList(o: EsListOptions): Promise<EsListResult> {
   const skipCountTerm = uncountableScanTerm(
     esQuery,
     splitQueryTerms(esQuery),
-    regexRequested(o, esQuery) ? 0 : -1,
+    o.regex ? 0 : -1,
   );
 
   // Round 69 F-69-4/F-69-5, widened in round 70: these families have no LISTING to wait for here either, not just
@@ -3092,7 +3231,7 @@ async function fetchEsList(o: EsListOptions): Promise<EsListResult> {
       // es writes the export file as it goes, so a call that was aborted, timed out or errored has
       // already left a file (usually empty, sometimes partial) behind by the time it fails here.
       await dropExportFiles();
-      throw new Error(esFailureMessage(res, esQuery, regexRequested(o, esQuery) ? 0 : -1));
+      throw new Error(esFailureMessage(res, esQuery, o.regex ? 0 : -1));
     }
     csvMode = true;
     outFile = tmpFile.replace(/\.tsv$/, ".csv");
@@ -3100,19 +3239,16 @@ async function fetchEsList(o: EsListOptions): Promise<EsListResult> {
     // only the switch left the original .tsv path sitting in the array, where
     // es.exe read it as an extra search term and the fallback matched nothing
     // (verified 2026-11-04: 0 rows with the stray path, 20 without it).
-    const csvArgs: string[] = [];
-    for (let i = 0; i < resultArgs.length; i++) {
-      if (resultArgs[i] === "-export-tsv") {
-        csvArgs.push("-export-csv", outFile);
-        if (resultArgs[i + 1] === tmpFile) i++;
-        continue;
-      }
-      csvArgs.push(resultArgs[i]);
+    const csvArgs = [...resultArgs];
+    const exportFlagIdx = csvArgs.indexOf("-export-tsv");
+    if (exportFlagIdx >= 0) {
+      const drop = csvArgs[exportFlagIdx + 1] === tmpFile ? 2 : 1;
+      csvArgs.splice(exportFlagIdx, drop, "-export-csv", outFile);
     }
     res = await runEs(csvArgs, o.signal);
     if (res.spawnError || res.code !== 0) {
       await dropExportFiles();
-      throw new Error(esFailureMessage(res, esQuery, regexRequested(o, esQuery) ? 0 : -1));
+      throw new Error(esFailureMessage(res, esQuery, o.regex ? 0 : -1));
     }
   }
 
@@ -3151,18 +3287,15 @@ async function fetchEsList(o: EsListOptions): Promise<EsListResult> {
       );
     }
     const raw = readFileSync(outFile, "utf-8");
-    const lines = raw
-      .split(/\r?\n/)
+    const rawLines = csvMode ? csvRecords(raw) : raw.split(/\r?\n/);
+    const lines = rawLines
       .map((l) => (csvMode ? csvLineToTabs(l) : l))
-      // Round 17 F-17-A. In details (TSV) mode a tab IS a field separator, so a whitespace trim
-      // deleted trailing EMPTY property columns: `columns:["author"]` printed a 4-field header over
-      // 3-field rows (measured - and `columns:["date-acquired","extension"]` kept its empty field only
-      // because a value followed it), which lets a reader mapping by position take date-modified for
-      // the column it asked for. Plain (path-only) lines keep the old trim.
-      .map((l) => (o.detailsMode ? l.replace(/[^\S\t]+$/, "") : l.replace(/\s+$/, "")))
+      // Keep every character verbatim, including a trailing space in a legal Windows path or a last
+      // property value and trailing empty fields. split(/\r?\n/) already consumed the line ending.
       .filter((l) => l.length > 0);
     return {
-      esQuery,      escapeWarning,
+      esQuery,
+      escapeWarning,
       countSkippedTerm: countSkip,
       total,
       totalSizeBytes: sizeAns.bytes,
@@ -3220,21 +3353,26 @@ function renderGrepGroupEntries(
   const lines = group.lines ?? [];
   const matchSet = new Set(group.matches);
 
-  // Union of [m-context, m+context] over all matches (overlapping ranges
-  // merge), sorted by line number.
-  const lineNums: number[] = [];
-  const seen = new Set<number>();
+  // Union of [m-context, m+context] over all matches: sort and merge the intervals BEFORE walking,
+  // so a huge context value costs one pass over the file rather than one pass per match.
+  const ranges: Array<[number, number]> = [];
   for (const m of group.matches) {
     const lo = Math.max(1, m - context);
     const hi = Math.min(lines.length, m + context);
-    for (let l = lo; l <= hi; l++) {
-      if (!seen.has(l)) {
-        seen.add(l);
-        lineNums.push(l);
-      }
-    }
+    if (lo <= hi) ranges.push([lo, hi]);
   }
-  lineNums.sort((a, b) => a - b);
+  ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const lineNums: number[] = [];
+  for (const [lo0, hi0] of ranges) {
+    let lo = lo0;
+    const hi = hi0;
+    if (lineNums.length > 0 && lo <= lineNums[lineNums.length - 1] + 1) {
+      const last = lineNums[lineNums.length - 1];
+      if (hi <= last) continue;
+      lo = last + 1;
+    }
+    for (let l = lo; l <= hi; l++) lineNums.push(l);
+  }
 
   type Entry =
     | { kind: "separator" }
@@ -3367,6 +3505,7 @@ async function checkHealth(): Promise<Health> {
       const where = spawnSync("where", ["es.exe"], {
         encoding: "utf-8",
         timeout: WHERE_TIMEOUT_MS,
+        windowsHide: true,
       });
       if (where.status === 0) {
         h.esPath = where.stdout.trim().split(/\r?\n/)[0];
@@ -3680,11 +3819,11 @@ function duplicateColumnNote(dropped: string[]): string {
  * A property column that came back blank on every fetched row. TWO different things cause that and the note
  * tells them apart: FIVE properties (date-run, date-recently-changed, date-acquired, lens-model, people)
  * answer blank on every row of every file kind measured here, and FOUR more (word-count, line-count,
- * last-author, slide-count) fill ONLY legacy OLE documents: `word-count` and `line-count` on 6 of 12
- * `ext:doc`, `last-author` on 6 of 12 `ext:doc` and 8 of 14 `ext:xls`, `slide-count` on 5 of 9 `ext:ppt`
- * (driven 2026-11-06 - no corpus in the earlier sweeps was an OLE document, which is why all nine were filed
+ * last-author, slide-count) fill ONLY legacy OLE documents: `word-count` and `line-count` on 6 of 8
+ * `ext:doc`, `last-author` on 6 of 8 `ext:doc` and 8 of 11 `ext:xls`, `slide-count` on 5 of 5 `ext:ppt`
+ * (driven 2026-11-06; corpora re-counted 2026-12-19 at 8/11/5 rows - no corpus in the earlier sweeps was an OLE document, which is why all nine were filed
  * as dead). A SPARSE property is blank on the kinds that do not carry it - `author`
- * fills on 13 of 40 `ext:pdf` and 6 of 12 `ext:doc` but 0 of 25 `ext:docx`, `page-count` on 28 of 40
+ * fills on 13 of 40 `ext:pdf` and 6 of 8 `ext:doc` but 0 of 25 `ext:docx`, `page-count` on 28 of 40
  * `ext:pdf`, `latitude` on 1 of 40 `ext:png` (round 104's sweep). Round 105 rewrote this note and the string
  * below, which used to file `author` and `latitude` among the never-populated ones. Either way a blank field
  * is not evidence the file lacks the value, and a caller mapping fields by position cannot see the
@@ -3765,6 +3904,41 @@ function regexPatternTermIndex(params: { regex?: boolean }, query: string): numb
   return -1;
 }
 
+/** Raw spans of glued regex:<value> terms. Their `|`, `<`, `>` and parens are regex grammar, not
+ * Everything joins or groups; queryAtoms/topLevelAlternatives/groupsIn skip them as opaque spans. */
+function regexValueSpans(text: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let inQuotes = false;
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && !inQuotes && /\s/.test(text[i])) i++;
+    if (i >= text.length) break;
+    const start = i;
+    let cur = "";
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '"') {
+        if (inQuotes && cur.endsWith("\\")) cur = cur.slice(0, -1);
+        inQuotes = !inQuotes;
+        cur += ch;
+        i++;
+        continue;
+      }
+      if (/\s/.test(ch) && !inQuotes) break;
+      cur += ch;
+      i++;
+    }
+    if (cur !== "" && /^regex:\S/i.test(cur)) spans.push({ start, end: i });
+  }
+  return spans;
+}
+
+/** Pipes inside the first whitespace term when that term is handed to `-regex`. */
+function patternPipeCount(query: string, patternIndex: number): number {
+  if (patternIndex !== 0) return 0;
+  return ((splitQueryTerms(query)[0] ?? "").match(/\|/g) ?? []).length;
+}
+
 /**
  * Split a query into terms and report which term a TOP-LEVEL `|` follows (the term on its left; the term
  * on its right is that index + 1). Each `<...>` group stays ONE term, double quotes and backslash escapes
@@ -3819,14 +3993,18 @@ const COMPARATOR_ARG_FUNCTIONS =
   /^(size|len|child-?count|child-?file-?count|child-?folder-?count|descendant-?count|hard-?link-?count|run-?count|date-?run|parent-?count|dm|dc|da|datemodified|datecreated|dateaccessed|height|width|bit-?depth|date-?taken|duration|channels|sample-?rate|bit-?rate):$/i;
 
 function comparatorGt(query: string, i: number): boolean {
-  if (query[i] !== ">") return false;
-  const m = /([A-Za-z][A-Za-z0-9_-]*:)>$/.exec(query.slice(0, i + 1));
-  return m !== null && COMPARATOR_ARG_FUNCTIONS.test(m[1]);
+  if (query[i] !== ">" || query[i - 1] !== ":") return false;
+  let j = i - 2;
+  while (j >= 0 && /[A-Za-z0-9_-]/.test(query[j])) j--;
+  const word = query.slice(j + 1, i - 1);
+  return word.length > 0 && COMPARATOR_ARG_FUNCTIONS.test(`${word}:`);
 }
 
 function queryAtoms(query: string): { atoms: string[]; pipes: number[] } {
   const atoms: string[] = [];
   const pipes: number[] = [];
+  const spans = regexValueSpans(query);
+  let sp = 0;
   let depth = 0;
   let inQuote = false;
   let cur = "";
@@ -3837,12 +4015,13 @@ function queryAtoms(query: string): { atoms: string[]; pipes: number[] } {
     }
   };
   for (let i = 0; i < query.length; i++) {
-    const ch = query[i];
-    if (ch === "\\") {
-      cur += ch + (query[i + 1] ?? "");
-      i++;
+    while (sp < spans.length && i >= spans[sp].end) sp++;
+    if (sp < spans.length && i >= spans[sp].start && i < spans[sp].end) {
+      cur += query.slice(i, spans[sp].end);
+      i = spans[sp].end - 1;
       continue;
     }
+    const ch = query[i];
     if (ch === '"') {
       inQuote = !inQuote;
       cur += ch;
@@ -3889,18 +4068,6 @@ function queryAtoms(query: string): { atoms: string[]; pipes: number[] } {
  * through group grammar, while `-regex plain -- <ancestor:"…answertrim" |>` answered 422 (the pattern's own
  * count, group limiting nothing) against `-regex plain -- <ancestor:"…answertrim">` = 0.
  */
-function inQuotesAt(query: string, idx: number): boolean {
-  let n = 0;
-  for (let k = 0; k < idx; k++) {
-    if (query[k] === "\\") {
-      k++;
-      continue;
-    }
-    if (query[k] === '"') n++;
-  }
-  return n % 2 === 1;
-}
-
 /** The alternatives of one group body, split on the `|` characters that are NOT inside a nested group. The
  *  split defers to topLevelAlternatives, which is the only splitter here that knows a `>` glued to `word:` is
  *  a comparator and not the nested group's closing bracket: without that, the `>` of `<size:>1kb` closed the
@@ -3936,43 +4103,40 @@ function groupsIn(
       patEnd = patStart + pat.length;
     }
   }
+  const spans = regexValueSpans(query);
+  let sp = 0;
+  const stack: number[] = [];
+  const candidates: number[] = [];
+  // A structural bound on how many group bodies the note builders materialize. A legal query can
+  // nest thousands of unclosed `<`; every group's body would otherwise hold the whole suffix and
+  // make the note phase quadratic in memory. The query es.exe receives is untouched.
+  const MAX_GROUPS = 128;
+  const closeByStart = new Map<number, number>();
+  let inQuote = false;
   for (let i = 0; i < query.length; i++) {
-    if (query[i] !== "<") continue;
-    if (query[i - 1] === ":") continue;
-    if (inQuotesAt(query, i)) continue;
-    if (patStart >= 0 && i >= patStart && i < patEnd) continue;
-    let depth = 0;
-    let inQuote = false;
-    let close = -1;
-    for (let j = i; j < query.length; j++) {
-      const ch = query[j];
-      if (ch === "\\") {
-        j++;
-        continue;
-      }
-      if (ch === '"') {
-        inQuote = !inQuote;
-        continue;
-      }
-      if (inQuote) continue;
-      if (ch === "<") depth++;
-      else if (ch === ">") {
-        // A `>` glued straight onto `word:` is that FUNCTION's comparator, not the group's closing bracket, so
-        // the group stays open past it (`<size:>1kb>` is ONE alternative - see comparatorGt).
-        if (comparatorGt(query, j)) continue;
-        if (--depth === 0) {
-          close = j;
-          break;
-        }
-      }
+    while (sp < spans.length && i >= spans[sp].end) sp++;
+    if (sp < spans.length && i >= spans[sp].start && i < spans[sp].end) continue;
+    const ch = query[i];
+    if (ch === '"') {
+      inQuote = !inQuote;
+      continue;
     }
-    // An unclosed `<` runs to the end of the query and has NO closing `>` to trim, so the body ends at the
-    // string, not one short of it (measured: `<ancestor:"…answertrim" |` has alternatives `AQ ` and the empty
-    // one - trimming the `|` away hid the whole shape). Groups nested inside an unclosed group are still
-    // grammar, so the scan keeps going instead of stopping here (see the block comment above).
+    if (inQuote) continue;
+    if (ch === "<") {
+      stack.push(i);
+      if (query[i - 1] !== ":" && !(patStart >= 0 && i >= patStart && i < patEnd) && candidates.length < MAX_GROUPS) candidates.push(i);
+      continue;
+    }
+    if (ch === ">" && stack.length > 0 && !comparatorGt(query, i)) {
+      const opener = stack.pop()!;
+      closeByStart.set(opener, i);
+    }
+  }
+  for (const start of candidates) {
+    const close = closeByStart.get(start) ?? -1;
     const bodyEnd = close === -1 ? query.length : close;
     const end = bodyEnd + 1;
-    out.push({ body: query.slice(i + 1, bodyEnd), end, start: i, text: query.slice(i, end) });
+    out.push({ body: query.slice(start + 1, bodyEnd), end, start, text: query.slice(start, end) });
   }
   return out;
 }
@@ -4041,8 +4205,9 @@ function positiveScopeTerm(text: string): boolean {
  *  answered 1, because there the folder term sits outside the join). Returns the whole query with the
  *  group's own text cut when the group is not one whole atom (a bang or a prefix glued to it): the safe
  *  answer there is to keep the older, wider suppression. */
-function boundingTermsOutsideJoin(query: string, group: { text: string; start: number; end: number }): string {
-  const { atoms, pipes } = queryAtoms(query);
+function boundingTermsOutsideJoin(query: string, group: { text: string; start: number; end: number },
+  cached?: { atoms: string[]; pipes: number[] }): string {
+  const { atoms, pipes } = cached ?? queryAtoms(query);
   const gi = atoms.indexOf(group.text);
   if (gi === -1) return `${query.slice(0, group.start)} ${query.slice(group.end)}`;
   const exempt = new Set<number>([gi]);
@@ -4062,6 +4227,7 @@ function unscopedGroupBranch(
   query: string,
   patternIndex = -1,
 ): { branch: string; group: string } | null {
+  const scan = queryAtoms(query);
   for (const g of groupsIn(query, patternIndex)) {
     const branches = groupBranchTexts(g.body);
     if (branches.length < 2) continue;
@@ -4071,7 +4237,7 @@ function unscopedGroupBranch(
     // A positive scope that applies to the whole result bounds every alternative, so the note stands down.
     // A negated one removes rows from the whole index and bounds nothing; so does a term that sits inside
     // the group's own `|` join, because `|` joins only the two terms it touches.
-    if (positiveScopeTerm(boundingTermsOutsideJoin(query, g))) continue;
+    if (positiveScopeTerm(boundingTermsOutsideJoin(query, g, scan))) continue;
     return { branch: bad.trim(), group: g.text };
   }
   return null;
@@ -4150,8 +4316,7 @@ function orLeakPair(query: string, patternIndex = -1): { left: string; right: st
   const { atoms, pipes } = queryAtoms(query);
   // How many pipes live inside the pattern term's own text: those are regex alternation. Everything else is
   // Everything's OR. (splitQueryTerms, not atoms, because the pattern slot is the first WHITESPACE term.)
-  const patPipes =
-    patternIndex === 0 ? ((splitQueryTerms(query)[0] ?? "").match(/\|/g) ?? []).length : 0;
+  const patPipes = patternPipeCount(query, patternIndex);
   for (const p of pipes) {
     const left = atoms[p];
     const right = atoms[p + 1];
@@ -4227,19 +4392,17 @@ function notOperatorNote(terms: string[], query = "", patternIndex = -1): string
   // note below cannot tell those two situations apart, so this branch states the literal rule and the
   // check that decides which case the caller is in.
   if (!isPattern && parenAtom(bang)) {
-    return `\n[everything_search: ${bang} excludes every file whose name literally contains the text ` +
-      `${bang.slice(1)} - the parentheses are ordinary name characters, Everything has no grouping operator, ` +
+    return `\n[everything_search: ${boundedEcho(bang)} excludes every file whose name literally contains the text ` +
+      `${boundedEcho(bang.slice(1))} - the parentheses are ordinary name characters, Everything has no grouping operator, ` +
       `and the test is a substring test at any position in the name. Where no name holds that text the ` +
       `exclusion removes nothing and the rows you meant to drop stay (measured 2026-11-04: ` +
       `ancestor:"…dash48" !(plain) kept all 4 rows of that folder, where ancestor:"…dash48" !plain kept 3; in ` +
       `a folder that does hold a file named (plain).txt the same query is a working exclusion, 4 rows of 5). ` +
       `Keep the parentheses if you meant a literal "(" in a name; otherwise delete them, or quote the whole ` +
-      `term ("${bang}") if the name itself starts with "!"` +
-      // Round 152 F-7: `queryAtoms` splits this atom at its internal `|`, so the exclusion covers only
-      // the left fragment - the right branch is a join side whose matches are kept.
+      `term ("${boundedEcho(bang)}") if the name itself starts with "!"` +
       (bang.includes("|")
         ? ". Note this atom's \"|\": queryAtoms splits it, so the exclusion covers only " +
-          (bang.slice(1, bang.indexOf("|")) || "(nothing)") + " - the branch right of the \"|\" is a " +
+          boundedEcho(bang.slice(1, bang.indexOf("|")) || "(nothing)") + " - the branch right of the \"|\" is a " +
           "separate search whose matches are KEPT (\"|\" joins only the two terms it touches); " +
           "group with <...> or delete the \"|\" to exclude both" : "") + "`]";
   }
@@ -4250,10 +4413,10 @@ function notOperatorNote(terms: string[], query = "", patternIndex = -1): string
   // pipe is alternation inside one pattern, not a join of two terms.
   const { atoms, pipes } = queryAtoms(query);
   if (!isPattern && pipes.some((p) => atoms[p] === bang || atoms[p + 1] === bang)) {
-    return `\n[everything_search: ${bang} sits on one side of a "|", and "|" joins only the two terms it ` +
+    return `\n[everything_search: ${boundedEcho(bang)} sits on one side of a "|", and "|" joins only the two terms it ` +
       `touches, so every match of the other side is kept and this answer CAN still contain ` +
-      `${bang.slice(1)}. Group the alternatives with <...> so ${bang} stands outside the join, or quote the ` +
-      `term ("${bang}") if you meant a file name that starts with "!"]`;
+      `${boundedEcho(bang.slice(1))}. Group the alternatives with <...> so ${boundedEcho(bang)} stands outside the join, or quote the ` +
+      `term ("${boundedEcho(bang)}") if you meant a file name that starts with "!"]`;
   }
   if (isPattern) {
     // Which sentence is TRUE depends on the pattern's own characters: an atom with no parentheses must not be
@@ -4282,7 +4445,7 @@ function notOperatorNote(terms: string[], query = "", patternIndex = -1): string
     const later = laterIdx >= 0 ? terms[laterIdx] : null;
     const laterInJoin =
       later != null && pipes.some((p) => atoms[p] === later || atoms[p + 1] === later);
-    return `\n[everything_search: ${patternTerm} is the FIRST term of a regex query, so it is sent to es.exe as the ` +
+    return `\n[everything_search: ${boundedEcho(patternTerm)} is the FIRST term of a regex query, so it is sent to es.exe as the ` +
       `-regex pattern with a leading !: the ! is Everything's NOT even inside the pattern, so it drops every ` +
       `name the pattern matches, at any position in the name` +
       (patParen
@@ -4302,21 +4465,21 @@ function notOperatorNote(terms: string[], query = "", patternIndex = -1): string
       (later == null
         ? ""
         : laterInJoin
-          ? ` Separate from the pattern, ${later} is a LATER term - only the first term is sent to -regex, so ` +
+          ? ` Separate from the pattern, ${boundedEcho(later)} is a LATER term - only the first term is sent to -regex, so ` +
             `this one is literal text and not part of the pattern. It also sits on one side of a "|", and "|" ` +
-            `joins only the two terms it touches, so check the count before treating ${later} as an exclusion.`
-          : ` Separate from the pattern, ${later} is a LATER term - only the first term is sent to -regex, so ` +
+            `joins only the two terms it touches, so check the count before treating ${boundedEcho(later)} as an exclusion.`
+          : ` Separate from the pattern, ${boundedEcho(later)} is a LATER term - only the first term is sent to -regex, so ` +
             `this one is literal text and not part of the pattern: it is Everything's NOT and removes every ` +
-            `name containing ${later.slice(1)} from the pattern's matches (measured 2026-11-04 in the same ` +
+            `name containing ${boundedEcho(later.slice(1))} from the pattern's matches (measured 2026-11-04 in the same ` +
             `4-file folder: the pattern !plain kept 2 rows and the same query with !open added kept 1). Where ` +
             `no name holds that text the exclusion removes nothing.`) +
       `]`;
   }
-  return `\n[everything_search: ${bang} is Everything's NOT operator: this answer EXCLUDES every match of ` +
-    `${bang.slice(1)}, and a match means the text appears ANYWHERE in the name - or, for a function-shaped ` +
+  return `\n[everything_search: ${boundedEcho(bang)} is Everything's NOT operator: this answer EXCLUDES every match of ` +
+    `${boundedEcho(bang.slice(1))}, and a match means the text appears ANYWHERE in the name - or, for a function-shaped ` +
     `target like path:/ancestor:, anywhere in the FULL PATH - not just at the front ` +
     `(measured 2026-11-04: in a 4-file folder !plain dropped plain.txt AND (plain).txt, 2 rows kept). To ` +
-    `search for such a name literally, quote the term: "${bang}"]`;
+    `search for such a name literally, quote the term: "${boundedEcho(bang)}"]`;
 }
 
 /**
@@ -4335,21 +4498,20 @@ export function countGrammarNotes(
   query: string,
   n: number | null,
 ): string {
-  const patternIndex = regexRequested(params, query) ? 0 : -1;
+  const patternIndex = params.regex ? 0 : -1;
   // Round 120: A COUNT ANSWER has no truncateHead and no budget of its own, so these caps are the only
   // thing between a caller's text and the ceiling this tool STATES in its own description ("output capped at
   // 15KB"). Measured before the caps: `…mod93 !<20,000-byte term>` with count_only:true answered 41 rows in an
   // answer of 62,473 bytes because the NOT-operator note quoted the caller's whole 60,353-byte term, and
   // three long notes together answered in 58,440 bytes. Each note is capped; the SET is capped.
+  const groupNote = groupBranchNote(query, patternIndex);
   const notes =
     // Grammar atoms, not argv tokens (round 55 F-55-2): a <...> group is ONE atom here, so a bang inside a
     // group is not reported as a top-level `!(...)` term carrying the group's closing `>`.
     capAnswerNote(notOperatorNote(queryAtoms(query).atoms, query, patternIndex)) +
     capAnswerNote(orScopeNote(query, patternIndex)) +
-    capAnswerNote(groupBranchNote(query, patternIndex)) +
-    (groupBranchNote(query, patternIndex) === ""
-      ? capAnswerNote(unscopedBranchNote(query, patternIndex))
-      : "");
+    capAnswerNote(groupNote) +
+    (groupNote === "" ? capAnswerNote(unscopedBranchNote(query, patternIndex)) : "");
   if (n !== 0) return capNotesTotal(notes);
   const patIdx = regexPatternTermIndex(params, query);
   return capNotesTotal(
@@ -4399,8 +4561,7 @@ export function orphanPipeReport(
   // exempt, while a pipe after it is a separate argv term and a real Everything OR (measured 2026-11-04:
   // `*.js |` with regex:true answered 3,777,826 rows - the whole index - silently, because an exemption by
   // atom index treated that trailing pipe as part of the pattern).
-  const patPipes =
-    patternIndex === 0 ? ((splitQueryTerms(query)[0] ?? "").match(/\|/g) ?? []).length : 0;
+  const patPipes = patternPipeCount(query, patternIndex);
   const leading = patPipes === 0 && /^\s*\|/.test(query) && atoms.length > 0;
   const lonePipe = /^\s*\|\s*$/.test(query);
   const hasTrailing = pipes.some((p) => atoms[p] != null && atoms[p + 1] == null && p >= patPipes);
@@ -4411,28 +4572,58 @@ export function orphanPipeReport(
     seq.push({ term: a });
     if (i >= patPipes && pipes.includes(i)) seq.push({ pipe: true });
   });
-  // Leftmost orphaned pipe first, repeatedly. That order is also CAUSAL order: `dropped[0]` is the term beside
-  // the pipe the caller can SEE, and `dropped.slice(1)` are the ones a later orphan took.
+  // Leftmost orphaned pipe first. A min-heap of pipe indices pops the smallest pending index
+  // (O(n log n) rather than one full scan per cascade pass), and a drop re-queues only the pipes
+  // adjacent to the removed term, so even a thousand-pipe cascade is bounded.
   const dropped: string[] = [];
-  for (let pass = 0; pass <= seq.length; pass++) {
-    let moved = false;
-    for (let i = 0; i < seq.length; i++) {
-      const e = seq[i];
-      if (!e.pipe || e.inert) continue;
-      const hasL = i > 0 && seq[i - 1].term != null;
-      const hasR = i + 1 < seq.length && seq[i + 1].term != null;
-      if (hasL && hasR) continue;
-      if (!hasL && !hasR) {
-        e.inert = true;
-        continue;
-      }
-      const vi = hasL ? i - 1 : i + 1;
-      dropped.push(seq[vi].term!);
-      seq[vi] = {};
-      e.inert = true;
-      moved = true;
+  const heap: number[] = [];
+  const pushHeap = (v: number) => {
+    heap.push(v);
+    let k = heap.length - 1;
+    while (k > 0) {
+      const p = (k - 1) >> 1;
+      if (heap[p] <= heap[k]) break;
+      [heap[p], heap[k]] = [heap[k], heap[p]];
+      k = p;
     }
-    if (!moved) break;
+  };
+  const popHeap = () => {
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let k = 0;
+      for (;;) {
+        const l = 2 * k + 1;
+        if (l >= heap.length) break;
+        const r = l + 1;
+        const m = r < heap.length && heap[r] < heap[l] ? r : l;
+        if (heap[k] <= heap[m]) break;
+        [heap[k], heap[m]] = [heap[m], heap[k]];
+        k = m;
+      }
+    }
+    return top;
+  };
+  for (let i = 0; i < seq.length; i++) if (seq[i].pipe && !seq[i].inert) pushHeap(i);
+  while (heap.length > 0) {
+    const i = popHeap();
+    const e = seq[i];
+    if (!e || !e.pipe || e.inert) continue;
+    const hasL = i > 0 && seq[i - 1].term != null;
+    const hasR = i + 1 < seq.length && seq[i + 1].term != null;
+    if (hasL && hasR) continue;
+    if (!hasL && !hasR) {
+      e.inert = true;
+      continue;
+    }
+    const vi = hasL ? i - 1 : i + 1;
+    dropped.push(seq[vi].term!);
+    seq[vi] = {};
+    e.inert = true;
+    for (const ni of [vi - 1, vi + 1]) {
+      if (ni >= 0 && ni < seq.length && seq[ni].pipe && !seq[ni].inert) pushHeap(ni);
+    }
   }
   const survivors = seq.filter((e) => e.term != null).map((e) => e.term!);
   // Render what actually runs WITH ITS OWN SEPARATORS: two survivors still joined by a live pipe are a union,
@@ -4481,14 +4672,16 @@ function nameList(names: string[]): string {
  * The same drop fact for everything_grep's refusals, which are about FILES. Returns "" when nothing was
  * deleted, so a refusal that has nothing to do with an orphan `|` keeps its own wording.
  */
-export function orphanDropSentence(query: string): string {
+export function orphanDropSentence(query: string, bounded = true): string {
   const rep = orphanPipeReport(query);
   if (!rep || rep.dropped.length === 0) return "";
+  const dropText = bounded ? boundedEcho(rep.dropPhrase) : rep.dropPhrase;
+  const restText = bounded ? boundedEcho(rep.rest) : rep.rest;
   return (
-    `this query has a "|" with nothing on one side of it, so es.exe deleted ${rep.dropPhrase} before it ` +
+    `this query has a "|" with nothing on one side of it, so es.exe deleted ${dropText} before it ` +
     (rep.survivors.length === 0
       ? `selected anything - that left NO search term at all, so the file set is the ENTIRE INDEX.`
-      : `selected any files - the query that actually ran was ${rep.rest}.`)
+      : `selected any files - the query that actually ran was ${restText}.`)
   );
 }
 
@@ -4745,11 +4938,14 @@ export function orScopeNote(query: string, patternIndex = -1): string {
   // (ancestor:"…answertrim") | ancestor:"…join46" = 2 rows where the same query unwrapped = 407, and
   // ancestor:"…answertrim" | (ancestor:"…join46") = 405. The wording states the rule and the check rather
   // than asserting this answer's size, because a file name CAN legitimately contain parentheses.
+  const patPipes = patternPipeCount(query, patternIndex);
   for (const p of pipes) {
+    if (p < patPipes) continue;
     const wrapped = [atoms[p], atoms[p + 1]].find(
-      (a, k) => a != null && p + k !== patternIndex && parenAtom(a));
+      (a, k) => a != null && !(patternIndex === 0 && p + k <= patPipes)
+        && parenAtom(a) && !/^regex:\S/i.test(a));
     if (wrapped != null) {
-      return `\n[everything_search: "|" joins ONLY the two terms it touches, and ${wrapped} contains ` +
+      return `\n[everything_search: "|" joins ONLY the two terms it touches, and ${boundedEcho(wrapped)} contains ` +
         `parentheses, which Everything matches as ordinary name characters - there is no grouping ` +
         `operator. If no file name holds that text this side of the join contributed nothing, so the ` +
         `answer is smaller than the query asks for (measured: (ancestor:"…answertrim") | ` +
@@ -4927,7 +5123,7 @@ export function noResultsText(query: string, regexUsed = false, strictFlags: str
 // `case_sensitive`, `whole_word`, `match_path` and `diacritics` are deliberately absent because they change which
 // rows the count covers, and `total_size` has its own line.
 function countOnlyIgnoredAccount(
-  params: { sort?: string; order?: string; limit?: number },
+  params: { sort?: unknown; order?: unknown; limit?: unknown },
   detailsAsked: boolean,
   extraCols: string[],
   offset: number,
@@ -4938,8 +5134,8 @@ function countOnlyIgnoredAccount(
   // it, and the requested column list rides with the `columns` entry.
   if (detailsAsked) list.push("details");
   if (extraCols.length) list.push(`columns (${extraCols.join(", ")})`);
-  if (params.sort) list.push(`sort=${params.sort}`);
-  if (params.order) list.push(`order=${params.order}`);
+  if (params.sort) list.push(`sort=${String(params.sort)}`);
+  if (params.order) list.push(`order=${String(params.order)}`);
   if (params.limit != null) list.push(`limit=${params.limit}`);
   if (offset > 0) list.push(`offset=${offset}`);
   return {
@@ -5185,14 +5381,14 @@ export default function (pi: ExtensionAPI) {
             "files that carry them (`tags` read 0 of 40 `ext:jpg` and 1 of 40 `ext:png`). The AUDIO technical " +
             "properties (`length`, `audio-bitrate`, " +
             "`total-bitrate`, `audio-channels`, `audio-sample-rate`, `audio-bits-per-sample`) are dense on " +
-            "`ext:mp3` (40 of 40) and on `ext:mp4` (40 of 40), but over `ext:wav` they filled 38 of 40 - 2 wav " +
-            "rows carry no audio properties at all. `video-bitrate` and `frame-rate` need a VIDEO " +
+            "`ext:mp3` (40 of 40), `ext:mp4` (40 of 40) and `ext:wav` (40 of 40) - the wav rows carry every " +
+            "audio property now (re-driven 2026-12-19; the earlier 38-of-40 account is superseded). `video-bitrate` and `frame-rate` need a VIDEO " +
             "corpus: 0 of 40 `ext:mp3`, 40 of 40 `ext:mp4`. Audio TAGS are sparse (`artist`, `album`, `title` " +
             "2 of 40 `ext:mp3`, `year` 3 of 40, `track` 1 of 40, `genre` 1 of 40 `ext:wav`; 2026-11-05 read 3 " +
             "and 4). `page-count` " +
             "needs a document (28 of 40 `ext:pdf`) and `company`, `product-name`, " +
             "`product-version` and `version` an executable (32 of 40 `ext:exe`). `author` and `title` answer on " +
-            "PDFs (13 and 15 of 40), on `.doc` (6 of 12), and wherever a PNG text chunk or an audio tag carries " +
+            "PDFs (13 and 15 of 40), on `.doc` (6 of 8), and wherever a PNG text chunk or an audio tag carries " +
             "them (`author` 1 and `title` 1 of 40 `ext:png`, `title` 2 of 40 `ext:mp3`) - but all 25 `ext:docx` " +
             "rows here came back BLANK for `author`, `title` AND " +
             "`page-count`, so a Word-document corpus buys none of the document columns. `hard-link-count` " +
@@ -5217,10 +5413,10 @@ export default function (pi: ExtensionAPI) {
             "file kind sampled on this box: `date-run`, `date-recently-changed`, `date-acquired` (ask " +
             "`date-created` instead), `lens-model` and `people` - each 0 of 40 over `ext:csv`, `ext:mjs`, " +
             "`ext:ttf`, `ext:md`, `ext:pdf` and `ext:mp3` driven 2026-11-06. Four more fill ONLY legacy OLE " +
-            "documents and nothing else: `word-count` 6 of 12 `ext:doc` and 5 of 9 `ext:ppt`, `line-count` " +
-            "6 of 12 `ext:doc` (0 of 9 `ext:ppt`), both 0 of 25 `ext:docx` and 0 of 40 `ext:pdf`, " +
-            "`last-author` 6 of 12 `ext:doc`, 8 of 14 `ext:xls`, 5 of 9 `ext:ppt`, and `slide-count` 5 of 9 " +
-            "`ext:ppt` - `ext:ppt` is the corpus that answered those, there being no .pptx here. " +
+            "documents and nothing else: `word-count` 6 of 8 `ext:doc` and 5 of 5 `ext:ppt`, `line-count` " +
+            "6 of 8 `ext:doc` (0 of 5 `ext:ppt`), both 0 of 25 `ext:docx` and 0 of 40 `ext:pdf`, " +
+            "`last-author` 6 of 8 `ext:doc`, 8 of 11 `ext:xls`, 5 of 5 `ext:ppt`, and `slide-count` 5 of 5 " +
+            "`ext:ppt` - re-driven 2026-12-19 over 8/11/5-row corpora, there being no .pptx here. " +
             "Invalid names " +
             "are rejected with the full 55-name allowlist. A SHELL-property column costs " +
             "about 0.7-1.3 ms per row FETCHED (measured 2026-11-05 as a slope over an `ext:exe` scope of roughly "
@@ -5274,6 +5470,10 @@ export default function (pi: ExtensionAPI) {
       // bad name answered "[count_only returns the count only: sort=bitrate is not applied to this answer]"
       // here and `sort:{}` echoed "sort=[object Object]" - the verdict depended on an unrelated parameter.
       validateSortOrder(params.sort, params.order);
+      // TypeBox leaves these optional fields typed `unknown`; validateSortOrder above has already
+      // refused a bad name, and these locals are the string values the pipeline may use.
+      const sortParam = typeof params.sort === "string" ? params.sort : undefined;
+      const orderParam = typeof params.order === "string" ? params.order : undefined;
 
       const prep = prepareEsQuery(query);
 
@@ -5336,7 +5536,7 @@ export default function (pi: ExtensionAPI) {
         const deadTerm = uncountableScanTerm(
           prep.esQuery,
           splitQueryTerms(prep.esQuery),
-          regexRequested(asked, prep.esQuery) ? 0 : -1,
+          asked.regex ? 0 : -1,
         );
         // Round 71 F-71-2: a value function WITH partners is PRICED, not guessed. The AND of the partners is one
         // indexed count (40-60 ms measured), and if that many entries cannot be walked inside this 15 s leash the
@@ -5366,7 +5566,7 @@ export default function (pi: ExtensionAPI) {
                     (asked.totalSize
                       ? "\ntotal size: unknown - no -get-total-size call was made either, for the same "
                         + "reason as the count"
-                      : "") + ignoredNote,
+                      : "") + ignoredNote + capAnswerNote(foreignSearchNote),
                   ),
               },
             ],
@@ -5412,7 +5612,7 @@ export default function (pi: ExtensionAPI) {
           totalSizeP ?? Promise.resolve(null),
         ]);
         if (r.spawnError || r.code !== 0)
-          throw new Error(esFailureMessage(r, prep.esQuery, regexRequested(asked, prep.esQuery) ? 0 : -1));
+          throw new Error(esFailureMessage(r, prep.esQuery, asked.regex ? 0 : -1));
         const rawCount = r.stdout.toString("utf-8").trim();
         // Strict, the way everything_status parses the same reply: parseInt's NaN used to fall
         // through to 0, so a count that answered "n/a" (or nothing) with exit code 0 printed
@@ -5494,8 +5694,8 @@ export default function (pi: ExtensionAPI) {
         wholeWord: asked.wholeWord,
         matchPath: asked.matchPath,
         diacritics: asked.diacritics,
-        sort: params.sort,
-        order: params.order,
+        sort: sortParam,
+        order: orderParam,
         fetchCount,
         offset,
         detailsMode,
@@ -5517,7 +5717,9 @@ export default function (pi: ExtensionAPI) {
           text =
             (total != null
               ? `${total.toLocaleString("en-US")} matching, but `
-              : "The total did not answer; either way, ") +
+              : list.countSkippedTerm
+                ? "No count was asked for this query (total unknown); either way, "
+                : "The total did not answer; either way, ") +
             // The arms below offer narrowing because there it genuinely re-selects the fetched set.
             // THIS branch is gated only on offset >= MAX_FETCH, so the fetch has already stopped and
             // nothing but the offset moves the window (measured 2026-11-06 at offset 2000: the same
@@ -5601,7 +5803,7 @@ export default function (pi: ExtensionAPI) {
       trailingNotes += capAnswerNote(notOperatorNote(
         queryAtoms(query).atoms,
         query,
-        regexRequested(asked, query) ? 0 : -1,
+        asked.regex ? 0 : -1,
       ));
       // A top-level `|` splits the query into branches, and a scope term only limits its own branch, so
       // half the answer can come from every volume while the caller thinks it is scoped (orScopeNote).
@@ -5610,7 +5812,7 @@ export default function (pi: ExtensionAPI) {
       // `-regex "." -- ancestor:"…answertrim" | *.js` answered 310,464, the same count as the same query
       // with no regex at all). So the note stays live and the pattern term is named as the one join side
       // that cannot leak.
-      trailingNotes += capAnswerNote(orScopeNote(query, regexRequested(asked, query) ? 0 : -1));
+      trailingNotes += capAnswerNote(orScopeNote(query, asked.regex ? 0 : -1));
       // An alternative with NOTHING in it inside a <...> group is not a half-written scope, it is a
       // match-everything term, and the orphan machinery cannot see it at all: that pipe sits inside a group
       // (depth > 0), so no top-level pipe was orphaned and orScopeNote has nothing to report
@@ -5620,8 +5822,8 @@ export default function (pi: ExtensionAPI) {
       // alternatives, so a scoped alternative does not limit the unscoped one. The empty-alternative note wins
       // when both could apply, because an empty alternative matches everything.
       trailingNotes += capAnswerNote(
-        groupBranchNote(query, regexRequested(asked, query) ? 0 : -1)
-        || unscopedBranchNote(query, regexRequested(asked, query) ? 0 : -1));
+        groupBranchNote(query, asked.regex ? 0 : -1)
+        || unscopedBranchNote(query, asked.regex ? 0 : -1));
       if (asked.totalSize) {
         // A total that did not answer is admitted, not hidden. Round 19 measured the LIST path
         // printing nothing while the count said "(total unknown)"; round 21 found the count_only path
@@ -5633,9 +5835,9 @@ export default function (pi: ExtensionAPI) {
       }
       // `order` without `sort` is accepted and silently inert (a direction reverses a sort that
       // is not there); named, never swallowed - the discipline count_only answers already apply.
-      if (params.order && !params.sort) {
+      if (orderParam && !sortParam) {
         trailingNotes += capAnswerNote(
-          `\n[everything_search: order=${params.order} was accepted but changes nothing here - no ` +
+          `\n[everything_search: order=${orderParam} was accepted but changes nothing here - no ` +
           "`sort` was asked for, and a direction only reverses an existing order.]");
       }
       // `whole_word` in regex mode is that same shape: accepted, sent, and inert. Measured 2026-11-06 at
@@ -5656,9 +5858,9 @@ export default function (pi: ExtensionAPI) {
       // carriers say that hole exists; until now the answer itself never did - the caller saw only a short
       // page under a "total unknown" header. Measured 2026-11-06: `dc:2026-11-01` + sort=attributes answered
       // rows and printed no word about the sort it had let through unpriced.
-      if (params.sort && PER_ENTRY_SORT_COLUMNS.includes(params.sort) && list.countSkippedTerm) {
+      if (sortParam && PER_ENTRY_SORT_COLUMNS.includes(sortParam) && list.countSkippedTerm) {
         trailingNotes += capAnswerNote(
-          `\n[everything_search: sort=${params.sort} was not priced for this query - no count was askable `
+          `\n[everything_search: sort=${sortParam} was not priced for this query - no count was askable `
           + "(see `count_only`), so this answer may have ORDERED EVERY MATCH inside the list budget instead "
           + "of being refused. Narrow the query (`ext:`, `path:`, `ancestor:`) or drop the sort.]");
       }
@@ -5673,12 +5875,47 @@ export default function (pi: ExtensionAPI) {
       // eleven LIST-answer sites, capNotesTotal here - case 211 pins that count). One note quoting a
       // 20,523-byte query put notesBytes at 21,446,
       // made the maxBytes below NEGATIVE, and the answer printed zero rows at 21,555 bytes.
-      const notes = capNotesTotal(trailingNotes);
-      const notesBytes = Buffer.byteLength(notes);
-      const trunc = truncateHead(text, {
+      let notes = capNotesTotal(trailingNotes);
+      let notesBytes = Buffer.byteLength(notes);
+      let maxContentBytes = MAX_OUTPUT_BYTES - TRUNCATION_MARKER_RESERVE - notesBytes;
+      let trunc = truncateHead(text, {
         maxLines: DEFAULT_MAX_LINES,
-        maxBytes: MAX_OUTPUT_BYTES - TRUNCATION_MARKER_RESERVE - notesBytes,
+        maxBytes: maxContentBytes,
       });
+      // A header that cannot fit beside a saturated note set would otherwise lose the whole answer
+      // (truncateHead returns empty content with firstLineExceedsLimit). Keep the first line and
+      // cut the notes harder until it fits; notes are still disclosed, never silently deleted.
+      if (trunc.firstLineExceedsLimit) {
+        const lineEnd = text.indexOf("\n");
+        const firstLine = lineEnd === -1 ? text : text.slice(0, lineEnd);
+        const firstLineBytes = Buffer.byteLength(firstLine);
+        const notesBudget = Math.max(0, MAX_OUTPUT_BYTES - TRUNCATION_MARKER_RESERVE - firstLineBytes);
+        notes = capNotesToBudget(trailingNotes, notesBudget);
+        notesBytes = Buffer.byteLength(notes);
+        maxContentBytes = MAX_OUTPUT_BYTES - TRUNCATION_MARKER_RESERVE - notesBytes;
+        trunc = truncateHead(text, {
+          maxLines: DEFAULT_MAX_LINES,
+          maxBytes: maxContentBytes,
+        });
+      }
+      // Absolute guard: the first line alone over the content ceiling. It cannot happen for the
+      // bounded header (query echo plus fixed metadata prose stays under 6 KB), but never emit an
+      // empty content beside a marker merely because the header was long.
+      if (trunc.firstLineExceedsLimit) {
+        const hardLimit = MAX_OUTPUT_BYTES - TRUNCATION_MARKER_RESERVE;
+        const lineEnd = text.indexOf("\n");
+        const firstLine = lineEnd === -1 ? text : text.slice(0, lineEnd);
+        const restText = lineEnd === -1 ? "" : text.slice(lineEnd + 1);
+        const suffix = " ... [header truncated]";
+        const cutHeader = headBytes(firstLine, Math.max(0, hardLimit - Buffer.byteLength(suffix))) + suffix;
+        notes = "";
+        notesBytes = 0;
+        maxContentBytes = hardLimit;
+        trunc = truncateHead(cutHeader + (restText ? "\n" + restText : ""), {
+          maxLines: DEFAULT_MAX_LINES,
+          maxBytes: maxContentBytes,
+        });
+      }
       // After a byte/line cut the header must describe what RENDERED, not what was
       // asked for: an unrelabelled header reads as a promise the response does not keep
       // (observed 2026-11-04: "28,972 matching (showing 500)" above 187 lines).
@@ -5787,6 +6024,9 @@ export default function (pi: ExtensionAPI) {
           "everything_search's: that tool's `regex:true` hands the pattern to es.exe, whose grammar is " +
           "PCRE-family, so `[[:alpha:]]`, `\\p{L}`, `(?i:)`, `(?>…)`, `\\K`, `\\A` and `\\z` SELECT rows " +
           "there and are refused or read as literal letters here. " +
+          "Nested repeating quantifiers ((a+)+, (a*)*, (a+){2,}) are refused before compile because " +
+          "JavaScript RegExp has no backtracking timeout; an ambiguous alternation such as (a|aa)+ is " +
+          "not structurally caught, so avoid it. " +
           `A pattern longer than ${MAX_PARAM_BYTES.toLocaleString("en-US")} bytes is refused: this tool never spawns with it, but ` +
           "every refusal echoes it back verbatim, and a regular expression that long is a mistake, not a search.",
       }),
@@ -5871,10 +6111,20 @@ export default function (pi: ExtensionAPI) {
       // here too and do nothing; the suffix note beside the coverage note names them (round 92). Do
       // not write the shared list-runner's name in this region - .e2e-grep.mjs counts its mentions.
       const ignoredParams = SEARCH_ONLY_PARAMS.filter((k) => k in params);
+      const foreignGrepNote = foreignParamNote("everything_grep", params, FOREIGN_AT_GREP);
+      const ignoredGrepNote = () => {
+        if (ignoredParams.length === 0) return "";
+        const one = ignoredParams.length === 1;
+        return `[everything_grep: ${ignoredParams.join(", ")} ${one ? "is not a parameter" : "are not parameters"} of this ` +
+          `tool and ${one ? "was" : "were"} ignored - everything_search has them. No sort is sent to es.exe, so the ` +
+          "scan runs in Everything's own name order and a truncated answer covers the FIRST files of that order.]";
+      };
       let re: RegExp;
       if (!literal) {
         const dialect = patternDialectReject(pattern);
         if (dialect) throw new Error(dialect);
+        const redos = patternRedosReject(pattern);
+        if (redos) throw new Error(redos);
       }
       const flags =
         (ignoreCaseOn ? "i" : "") +
@@ -6016,7 +6266,7 @@ export default function (pi: ExtensionAPI) {
         // Round 58: the sentence names WHICH terms es.exe deleted, because the singular "the term beside the
         // empty side" covered up a cascade - `| ancestor:"…answertrim" | *.bin` deleted TWO terms and left
         // nothing, which is why its candidate count was 3,777,923 (measured 2026-11-04).
-        const orphanSentence = orphanDropSentence(esQuery);
+        const orphanSentence = orphanDropSentence(esQuery, false);
         const orphanHint = orphanSentence
           ? ` And: ${orphanSentence} Delete the "|" and retry.`
           : "";
@@ -6100,7 +6350,7 @@ export default function (pi: ExtensionAPI) {
                     + `counts of a live index, whose difference is ${fileRows.toLocaleString("en-US")})`)
               : `this answer's candidate list is FILE rows only, and this query's file-only count is not ` +
                 `askable (details.candidatesTotal is null), so no file figure is claimed here`) +
-            `. Candidate list: ${capBase} !attributes:d`;
+            `. Candidate list: ${boundedEcho(capBase)} !attributes:d`;
           rescueInfo = {
             rows: matchedRows,
             folders: folderRows!,
@@ -6242,7 +6492,9 @@ export default function (pi: ExtensionAPI) {
                     // spelling here is the in-query `regex:` function - and neither this branch nor
                     // noResultsText tested it, so `regex:(plain)` was told Everything has no grouping
                     // operator. Round 50 tested the flag spelling only.
-                    capAnswerNote(parenZeroNote(esQuery, "everything_grep"))),
+                    capAnswerNote(parenZeroNote(esQuery, "everything_grep"))) +
+                (foreignGrepNote ? capAnswerNote(foreignGrepNote) : "") +
+                (ignoredGrepNote() ? "\n" + capAnswerNote(ignoredGrepNote()) : ""),
             },
           ],
           // The SAME key set every other answer this tool gives carries, so a caller that
@@ -6496,7 +6748,7 @@ export default function (pi: ExtensionAPI) {
           skippedBinary++;
           continue;
         }
-        const lines = dec.text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+        const lines = dec.text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
         // A summary grep never renders (renderFile returns at its first line), so NOTHING ever reads a summary
         // call's stored lines - and because a summary call renders no bytes, the output budget that normally stops
         // the scan never fills, so every matching candidate's full content stayed live to the end of the call with
@@ -6564,7 +6816,9 @@ export default function (pi: ExtensionAPI) {
                 // return must carry it too, or the pointer names a note that never prints.
                 (capRescue !== ""
                   ? "\n" + capAnswerNote(`[everything_grep: ${capRescue}]`)
-                  : ""),
+                  : "") +
+                (foreignGrepNote ? capAnswerNote(foreignGrepNote) : "") +
+                (ignoredGrepNote() ? "\n" + capAnswerNote(ignoredGrepNote()) : ""),
             },
           ],
           // The same 19-key contract as every other answer this tool gives (see the
@@ -6598,6 +6852,24 @@ export default function (pi: ExtensionAPI) {
 
       const matchedFiles = files.filter((f) => f.matches.length > 0);
       const fileCount = matchedFiles.length;
+      // Unscanned rows have no status classification yet, so a folder row left behind a limit or
+      // byte-budget stop would otherwise be counted as a candidate FILE. Probe unscanned rows cheaply
+      // with the same stat/lstat rule the scan uses, and keep exact file/folder denominators everywhere
+      // a count is printed. Details.skippedDir still counts only folder rows the scan reached.
+      const probeCandidateDir = (abs: string): boolean => {
+        try {
+          if (statSync(abs).isDirectory()) return true;
+        } catch {
+          try {
+            const lst = lstatSync(abs);
+            if (lst.isSymbolicLink() || lst.isDirectory()) return true;
+          } catch { /* refused or gone: its type is unknown, not proved to be a folder */ }
+        }
+        return false;
+      };
+      const unscannedDirRows = files.filter((f) => f.status === "unscanned" && probeCandidateDir(f.abs)).length;
+      const allDirRows = files.filter((f) => f.status === "dir").length + unscannedDirRows;
+      const fileCandidates = files.length - allDirRows;
       let text: string;
       // Everything that will be printed except the notes: header line first, then either one line per
       // matching file (summary) or the rendered groups. Trimmed after the notes are built, never before.
@@ -6641,7 +6913,7 @@ export default function (pi: ExtensionAPI) {
           // Round 156 F-7: a folder row sitting behind the cut was never stat'd, so it hides in
           // `unscanned` - the marker must not call it a candidate FILE (the never-read note of
           // round 95 F-95-1 already gives folder rows their own clause; this is the same fact).
-          const dirRowsG = files.filter((f) => f.status === "dir").length;
+          const dirRowsG = allDirRows;
           suffixes.push(
             `[everything_grep: output budget (${formatSize(GREP_OUTPUT_MAX_BYTES)}) reached after ` +
               // Round 169 F-1/F-5: the noun agrees with what is being counted, and the denominator
@@ -6651,7 +6923,7 @@ export default function (pi: ExtensionAPI) {
               // 4 read). The folder arm's first cut also printed the noun twice - driven live through
               // execute(): "5 candidate candidate not scanned".
               `${totalMatches} matches in ${fileCount} files. ${notScanned} of ${files.length} ` +
-              `${dirRowsG ? "candidates" : `candidate file${notScanned === 1 ? "" : "s"}`} not ` +
+              `${dirRowsG ? `candidate${files.length === 1 ? "" : "s"}` : `candidate file${files.length === 1 ? "" : "s"}`} not ` +
               `scanned` +
               (dirRowsG
                 ? ` (the candidate list also held ${dirRowsG} folder row${dirRowsG === 1 ? "" : "s"}; `
@@ -6688,7 +6960,7 @@ export default function (pi: ExtensionAPI) {
       if (gone.length) notSearched.push({ n: gone.length, label: "indexed but no longer on disk", names: gone.map((f) => f.abs) });
       if (unreadable.length) notSearched.push({ n: unreadable.length, label: "could not be read (locked or access denied)", names: unreadable.map((f) => f.abs) });
       if (binaries.length) notSearched.push({ n: binaries.length, label: "binary", names: [] });
-      const dirRows = files.filter((f) => f.status === "dir").length;
+      const dirRows = allDirRows;
       // Round 226: the skip note's denominator is FILE candidates (folder rows excluded), and it is
       // printed IN the note because a COMPLETED zero-match scan carries no coverage note - that note
       // fires only when the scan stopped early (neverRead > 0) - so this marker was the only number
@@ -6704,7 +6976,7 @@ export default function (pi: ExtensionAPI) {
           return `${s.n} ${s.label}${named}`;
         });
         suffixes.push(
-          `[everything_grep: ${totalSkipped} of ${files.length - dirRows} candidate file${totalSkipped === 1 ? "" : "s"} NOT searched - ${parts.join("; ")}. `
+          `[everything_grep: ${totalSkipped} of ${fileCandidates} candidate file${fileCandidates === 1 ? "" : "s"} NOT searched - ${parts.join("; ")}. `
             + `The counts above exclude them; search those files directly if they matter.]`,
         );
       }
@@ -6729,12 +7001,12 @@ export default function (pi: ExtensionAPI) {
       // never-read + the skip note's buckets close over the files and the folders stand outside the sentence.
       // With no folder in the candidate list the note is BYTE-IDENTICAL to what it said before (cases 34, 118
       // and 133 quote it), so only the answers that were wrong change.
-      const neverRead = files.filter((f) => f.status === "unscanned").length;
+      const neverRead = files.filter((f) => f.status === "unscanned").length - unscannedDirRows;
       const searchedCount = files.filter((f) => f.status === "ok").length;
       if (neverRead > 0 && !budgetStopped) {
         suffixes.push(
           `[everything_grep: the counts above cover ${searchedCount} of ` +
-            `${files.length - dirRows} candidate files` +
+            `${fileCandidates} candidate file${fileCandidates === 1 ? "" : "s"}` +
             (dirRows
               ? ` (the candidate list also held ${dirRows} folder row${dirRows === 1 ? "" : "s"}, `
                 + "which this tool never opens)"
@@ -6769,16 +7041,9 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (capRescue !== "") suffixes.push(capAnswerNote(`[everything_grep: ${capRescue}]`));
-      const foreignGrepNote = foreignParamNote("everything_grep", params, FOREIGN_AT_GREP);
       if (foreignGrepNote !== "") suffixes.push(foreignGrepNote);
-      if (ignoredParams.length > 0) {
-        const one = ignoredParams.length === 1;
-        suffixes.push(
-          `[everything_grep: ${ignoredParams.join(", ")} ${one ? "is not a parameter" : "are not parameters"} of this ` +
-            `tool and ${one ? "was" : "were"} ignored - everything_search has them. No sort is sent to es.exe, so the ` +
-            "scan runs in Everything's own name order and a truncated answer covers the FIRST files of that order.]",
-        );
-      }
+      const ignoredGrep = ignoredGrepNote();
+      if (ignoredGrep !== "") suffixes.push(ignoredGrep);
       // A query that matches a DIRECTORY (Everything indexes folders) used to answer
       // "[0 matches in 0 files]" with nothing to explain it, where pi's grep - handed a directory -
       // searches inside it and answers normally. Measured 2026-11-04. Folders are deliberately NOT
@@ -6891,7 +7156,7 @@ export default function (pi: ExtensionAPI) {
       // Round 152 F-13: the escape-operator guard runs in the SHARED list pipeline - a grep `query`
       // holding `\ext:ts` gets the same false zero as a search query, so its warning rides along.
       // After the header line: pi parity keeps the FIRST line (the suite pins it).
-      if (candidateList.escapeWarning) text = rowLines[0] + "\n" + candidateList.escapeWarning + text.slice(rowLines[0].length);
+      if (candidateList.escapeWarning) text = rowLines[0] + "\n" + candidateList.escapeWarning.trimEnd() + text.slice(rowLines[0].length);
       if (suffixes.length > 0) text += "\n\n" + suffixes.join("\n");
 
       // Final guard: the header + marker reserves above make text ≤ cap by
@@ -6999,9 +7264,9 @@ export default function (pi: ExtensionAPI) {
       // everything_search "is not on disk … may have been deleted or renamed".
       let trimmedNameNote = "";
       if (/ $/.test(target)) {
-        let verbatimExists = true;
-        try { statSync(target); } catch { verbatimExists = false; }
-        if (!verbatimExists) {
+        let verbatimMissing = false;
+        try { statSync(target); } catch (err) { verbatimMissing = (err as NodeJS.ErrnoException)?.code === "ENOENT"; }
+        if (verbatimMissing) {
           // Drop ONE trailing space at a time and stop at the first name that is a directory (round 174
           // F-4). Stripping the whole run at once - the old replace(/ +$/,"") - stepped OVER the folder
           // whose own name ends in a space: a caller's extra space onto the real folder `round42space `
@@ -7063,12 +7328,16 @@ export default function (pi: ExtensionAPI) {
               const probe = /^[A-Za-z]:[\\/]/.test(uncFixed) || /^\\\\/.test(uncFixed)
                 ? uncFixed
                 : dirname(target) + "\\" + uncFixed;
+              let storedStatMissing = false;
               try {
                 statSync(probe);
                 linkTarget = probe;
-              } catch {
-                linkTargetMissing = uncFixed; // round 153 F-4: echo the path the stat actually asked
+              } catch (err) {
+                const code = (err as NodeJS.ErrnoException)?.code;
+                if (code === "EPERM" || code === "EACCES") linkTarget = probe; // a refused read is not proof that the target is dead
+                else storedStatMissing = true; // ENOENT and other failed stats keep the dead-target reading
               }
+              if (storedStatMissing) linkTargetMissing = uncFixed; // round 153 F-4: echo the path the stat actually asked
             }
           }
         }
@@ -7092,9 +7361,12 @@ export default function (pi: ExtensionAPI) {
           );
         }
         let st: ReturnType<typeof statSync> | null = null;
+        let statRefusal: string | null = null;
         try {
           st = statSync(target);
-        } catch {
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "EPERM" || code === "EACCES") statRefusal = code;
           st = null;
         }
         if (linkTargetMissing) {
@@ -7106,6 +7378,11 @@ export default function (pi: ExtensionAPI) {
           );
         }
         if (!st) {
+          if (statRefusal !== null) {
+            throw new Error(
+              `"${target}" could not be read (locked or access denied): statSync answered ${statRefusal}, so this tool cannot tell whether it is a folder or whether it is on disk - and Everything found nothing matching it either. This is a refused read, not proof that the folder was deleted or renamed; check the path's permissions instead.`,
+            );
+          }
           // A leading pair of backslashes is NOT one shape. A share - \\server\share and its extended
           // \\?\UNC\ form - really does make es.exe wait for the server. \\?\C:\ and \\.\C:\ name a
           // LOCAL volume in a Windows-only spelling, so the wait sentence is false for those and the
@@ -7216,7 +7493,13 @@ export default function (pi: ExtensionAPI) {
       // the parent forever, because Everything never traverses links). None of the three witnesses sees
       // that shape. The fresh case self-heals on retry; the LINK case never does, so the link shape now
       // gets its own note instead of a bare 0 (round 181 F-1).
+      const cancellationError = (leg?: EsOutcome) => new Error(esFailureMessage(
+        leg ?? {
+          stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: null,
+          spawnError: new Error("aborted"), aborted: "during",
+        }, target, -1, "path"));
       if (n === 0 && linkTarget === null && linkTargetMissing === null) {
+        if (signal?.aborted) throw cancellationError();
         let entries: string[] | null = null;
         try {
           entries = readdirSync(target);
@@ -7245,25 +7528,29 @@ export default function (pi: ExtensionAPI) {
               // A child that vanished mid-call is not evidence either way.
             }
           }
-          const under = await runEs(["-get-result-count", `ancestor:"${target}"`], signal, COUNT_TIMEOUT_MS);
+          if (signal?.aborted) throw cancellationError();
+          const under = await runEs(
+            ["-get-result-count", ...termArgs([], splitQueryTerms(`ancestor:"${target}"`))],
+            signal,
+            COUNT_TIMEOUT_MS,
+          );
+          if (under.aborted) throw cancellationError(under);
           const underText = under.stdout.toString("utf-8").trim();
           const underN = /^\d+$/.test(underText) ? Number(underText) : NaN;
-          // One predicate, asked twice (round 181 F-4 moved the arithmetic out of this if-chain so its
-          // truth table has a seam): the first call carries witnesses 1 and 2, and only when that says
-          // no does the handler spend a count call on size:>0 for the second. A null count is a count
-          // call that was unusable - spawn error, timeout, or a reply that is not a bare integer.
-          const underCount = !under.spawnError && !under.timedOut && under.code === 0 &&
+          const underCount = !under.spawnError && !under.timedOut && !under.aborted && under.code === 0 &&
             Number.isFinite(underN) ? underN : null;
           let contradicted = zeroWitness(childBytes, underCount, null);
           if (!contradicted && underCount !== null && underCount > 0) {
+            if (signal?.aborted) throw cancellationError();
             const heavy = await runEs(
               ["-get-result-count", ...termArgs([], splitQueryTerms(`ancestor:"${target}" size:>0`))],
               signal,
               COUNT_TIMEOUT_MS,
             );
+            if (heavy.aborted) throw cancellationError(heavy);
             const heavyText = heavy.stdout.toString("utf-8").trim();
             const heavyN = /^\d+$/.test(heavyText) ? Number(heavyText) : NaN;
-            const heavyCount = !heavy.spawnError && !heavy.timedOut && heavy.code === 0 &&
+            const heavyCount = !heavy.spawnError && !heavy.timedOut && !heavy.aborted && heavy.code === 0 &&
               Number.isFinite(heavyN) ? heavyN : null;
             contradicted = zeroWitness(childBytes, underCount, heavyCount);
           }
@@ -7286,6 +7573,7 @@ export default function (pi: ExtensionAPI) {
         if (entries === null) {
           throw new Error(folderZeroUnbackedText(target));
         }
+        if (signal?.aborted) throw cancellationError();
       }
       return {
         content: [
@@ -7339,9 +7627,9 @@ export default function (pi: ExtensionAPI) {
           "shell column probed that way reads all-blank: scope to the FILE KIND. Five names " +
           "render NOTHING for any file kind sampled: `date-run`, `date-recently-changed`, `date-acquired` " +
           "(ask `date-created` instead), `lens-model`, `people`. Four fill ONLY legacy OLE documents " +
-          "(filled/fetched): `word-count` 6/12 `ext:doc`, 5/9 `ext:ppt`; `line-count` 6/12 " +
-          "`ext:doc`; `last-author` 6/12 `ext:doc`, 8/14 `ext:xls`, 5/9 `ext:ppt`; `slide-count` " +
-          "5/9 `ext:ppt`."
+          "`word-count` 6/8 `ext:doc`, 5/5 `ext:ppt`; `line-count` 6/8 " +
+          "`ext:doc`; `last-author` 6/8 `ext:doc`, 8/11 `ext:xls`, 5/5 `ext:ppt`; `slide-count` " +
+          "5/5 `ext:ppt`."
         : "";
       return {
         content: [{ type: "text", text: SYNTAX_REF + extra }],

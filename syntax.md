@@ -130,7 +130,8 @@ its files on disk) — so `size:` matches folders as well as files, and `-get-to
   `size:tiny` 2,351,772 (that index less the six below); from `small` = `size:>10kb`; from
   `medium` = `size:>100kb`; from `large` = `size:>1mb`; from `huge` = `size:>16mb`;
   `size:gigantic` = `size:>128mb` — byte for byte, so the ladder is 10 KB, 100 KB,
-  1 MB, 16 MB, 128 MB, so `size:large` is the 1-16 MB band. The seven bands sum to that run's index (re-driven live).
+  1 MB, 16 MB, 128 MB, so `size:large` is the 1-16 MB band. The seven bands sum to sized rows
+  (`size:>=0`); 736 unsized rows match no `size:` tests.
 
 ## Dates
 `dm:` (modified) · `dc:` (created) · `da:` (accessed) · `date-changed:` (the entry-change stamp, its own column)
