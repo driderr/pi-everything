@@ -21,7 +21,7 @@ native pi tools wired directly to the index via `es.exe`.
 | `everything_status` | Diagnostics: es.exe presence, version and path, whether the running Everything **app** answers es.exe (there is no Windows service to start or query), indexed item count, and index freshness (stale-index warning). |
 
 **`everything_grep` output budget.** Output is capped at 20 KB and the scan stops as soon as the budget (or `limit`) is full — candidate files after that are not read, and the marker says so: `[everything_grep: output budget (20.0KB) reached after N matches in M files. K of C candidate files not scanned. …]`, where `C` is the whole candidate list so the count carries its own denominator, and folder candidates get a clause of their own.
-Lines over 500 chars render as their first 500 plus `... [truncated]` (a match row or a context row — the display cap and the anchor run through one path for both), with a footer when any line was cut; the anchor hash is always of the FULL line, so edits still operate on complete content.
+Lines over 500 chars render as their first 500 — or 499 when a surrogate pair straddles the cap, which pi's `truncateLine` keeps whole — plus `... [truncated]` (a match row or a context row; the display cap and anchor share one path), with a footer when any line was cut; the anchor hash is always of the FULL line.
 Per-file cap: once the running match total passes 50, a file renders at most 10 matches plus a `... +K more matches` note, and only when its own match count also exceeds 10 — a small file past that line prints in full, because nothing was dropped from it.
 `summary: true` returns per-file counts only; it is count-only, not exhaustive, so it stops at `limit` as well and names the candidate files it never read.
 
