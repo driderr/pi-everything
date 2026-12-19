@@ -39,6 +39,8 @@
     "README.md",
     "syntax.md",
     "docs/",
-    "LICENSE"
+    "LICENSE",
+    "bin/",
+    "THIRD_PARTY_NOTICES.md"
   ]
 }

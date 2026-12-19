@@ -15,7 +15,7 @@ native pi tools wired directly to the index via `es.exe`.
 | Tool | Purpose |
 |---|---|
 | `everything_search` | Machine-wide instant file search by name, path, extension, size or date. Content search is `everything_grep` — the `content:` query function is un-indexed on a typical Everything install and is refused as a candidate scope here. Params: `query`, `limit`, `offset`, `sort`, `order`, `details`, `count_only`, `total_size`, `columns`, `regex`, `case_sensitive`, `whole_word`, `match_path`, `diacritics`. |
-| `everything_grep` | Content search without the directory walk: `query` selects candidate files from the index (same syntax as `everything_search`; defaults to the current project, excluding node_modules/.git), then an in-process scan. Params: `pattern`, `query`, `ignoreCase`, `literal`, `context`, `limit`, `summary`. Output is hashline-anchored (`LINE:HASH|content`) — byte-compatible with the grep tool, feeds the edit tool. |
+| `everything_grep` | Content search without the directory walk: `query` selects candidate files from the index (same syntax as `everything_search`; defaults to the current project, excluding node_modules/.git), then ripgrep (>= 16) scans that explicit candidate file list over stdin (`--in0 -`); the npm package bundles official rg 16 binaries for win32-x64/arm64. Params: `pattern`, `query`, `ignoreCase`, `literal`, `context`, `limit`, `summary`. Output is hashline-anchored (`LINE:HASH|content`) — byte-compatible with the grep tool, feeds the edit tool. |
 | `everything_folder_size` | Recursive folder size from the index (instant, no disk scan). Param: `path`. |
 | `everything_syntax` | Returns the bundled full query-syntax reference (`syntax.md`) — agents call it when they need syntax beyond basics. Optional `include_columns: true` also returns the full 55-name property-column allowlist. |
 | `everything_status` | Diagnostics: es.exe presence, version and path, whether the running Everything **app** answers es.exe (there is no Windows service to start or query), indexed item count, and index freshness (stale-index warning). |
@@ -50,6 +50,7 @@ Three layers, so the agent never has to guess:
 - Recommended Everything options: **index folder size** (which `everything_folder_size` and the `size:` figures depend on) and the **USN journal with change monitoring** on each volume you want searched. Which volumes Everything watches and which properties it indexes decide what these tools can answer — those are your Everything options, not extension settings. Reference screenshots in `docs/options-screenshots/`.
 - es.exe **1.1.0.37 or newer** if you need a search-function value that contains a space (`ancestor:"C:\Program Files"`): that release added `-argv`, which is what carries the quoted value. Older builds keep the old argument shape, and the tools warn where such a query would otherwise answer a false zero or a plausible WRONG non-zero.
 - Tested against Everything 1.5.0.1423 + es.exe 1.1.0.37; 1.4-era es.exe also works (automatic CSV fallback in details mode)
+- **ripgrep (`rg`) >= 16.0.0** for `everything_grep`: npm installs bundle official 16.0.0 `rg.exe` for `win32-x64` and `win32-arm64` (`bin/`), so npm/pi users need no separate install. Manual/GitHub deploys need `rg >= 16` on PATH or `PI_EVERYTHING_RG`: install with `winget install --id BurntSushi.ripgrep.MSVC --exact`, `choco install ripgrep`, or the official Windows zip from https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0 (verify its `.sha256`). If `where rg` still shows pi's managed old `rg.exe`, replace it or put 16.x earlier on PATH.
 
 ## Install
 
@@ -59,9 +60,9 @@ The easiest way — from npm (pi.dev gallery):
 pi install npm:pi-everything
 ```
 
-(Windows only — Everything is a Windows file index. See Prerequisites below.)
+(Windows only — Everything is a Windows file index. The npm package bundles the official ripgrep 16.0.0 `rg.exe` for win32-x64 and win32-arm64, so npm/pi users need no separate ripgrep install. See Prerequisites below.)
 
-The manual deploy below still works if you prefer clone-and-copy.
+The manual deploy below still works if you prefer clone-and-copy; a manual/GitHub deploy needs ripgrep >= 16 on PATH (or `PI_EVERYTHING_RG`), because the four-file deploy does not carry a binary.
 ## Deploy
 
 Copy the extension files into pi's global extensions directory as its own
@@ -80,6 +81,7 @@ Auto-discovered (`~/.pi/agent/extensions/*/index.ts`); hot-reloadable with `/rel
 ## Implementation notes (measured against es.exe 1.1.0.37 + Everything 1.5.0.1423; behaviour re-derived 2026-11-07)
 
 - **UTF-8 via export files**: `es.exe` stdout uses the environment OEM codepage (é→0x8A in cp850, CJK→`?` — lossy). Results are always captured with `-export-txt` / `-export-tsv` (verified UTF-8), read as UTF-8, temp file deleted after.
+- **Ripgrep backend**: `everything_grep` sends only es.exe-selected FILE paths over stdin with `--in0 -` to `rg >= 16` (`--json --threads 1 --max-depth 0 --no-config`); no directory, glob or `--files` argument is ever passed, and `rg` never chooses a path. Resolution order is `PI_EVERYTHING_RG`, bundled `bin/win32-<arch>/rg.exe`, then PATH `rg`. Missing/older `rg` is refused with the resolved source/version and install hint. Bundled binary provenance and licenses are in `THIRD_PARTY_NOTICES.md`.
 - **Sort quirk**: direction must be hyphen-joined (`-sort size-descending`); space-separated (`-sort size descending`) silently treats the direction as a second search term and returns nothing. The extension always passes an explicit hyphen-joined direction.
 - **Pagination**: `-n N` fetches N; `-viewport-offset` only skips within that fetch. The extension fetches `offset+limit` (capped at 2000) and slices locally.
 - **Counts**: total matches come from `-get-result-count` (parallel with the results call, both ~50 ms).
@@ -150,3 +152,5 @@ reads `folder` beside the folder rows.
 ## Source attribution
 
 Query syntax reference adapted from CodingRookie98/everything-search (MIT License). Not affiliated with voidtools.
+
+Bundled ripgrep binaries: ripgrep 16.0.0 by Andrew Gallant and contributors, MIT OR Unlicense — see `THIRD_PARTY_NOTICES.md`.
