@@ -39,11 +39,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   rmSync,
   statSync,
@@ -62,9 +65,7 @@ import {
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
-  decodeForScan,
   escapeControlCharsForDisplay,
-  escapeForRegex,
   formatAnchoredLine,
 } from "./grep-core";
 
@@ -391,7 +392,7 @@ export function capNotesToBudget(notes: string, budget: number): string {
  *  established that a cause everything_status cannot diagnose must not send the caller there). */
 /** Which family a rejected string value belongs to, because the reason a ceiling exists is NOT the same for
  *  every one of them: a `query`, a `path` and a column name go onto es.exe's command line, while
- *  everything_grep's `pattern` never does (its scan opens the selected files and matches them in-process).
+ *  everything_grep's `pattern` goes to rg as one `-e` argument (the candidate paths travel on stdin).
  *  F-123-1, round 123 - the shared body told a pattern caller that their text was on a command line it never
  *  reached, which that parameter's own description contradicts. */
 type ParamShape = "sent" | "pattern" | "path";
@@ -411,8 +412,8 @@ function paramTooLongBody(name: string, bytes: number, shape: ParamShape = "sent
   const head = `${name} is ${bytes.toLocaleString("en-US")} bytes, over the ${MAX_PARAM_BYTES.toLocaleString("en-US")}-byte limit this tool puts on one value.`;
   if (shape === "pattern") {
     return head
-      + ` This tool never starts es.exe with a pattern value - everything_grep opens the files its query`
-      + ` selected and matches them in-process - so for THIS value the ceiling is NOT a command-line limit. It`
+      + ` This tool never starts es.exe with a pattern value - everything_grep passes the pattern as one`
+      + ` rg argument while the candidate paths travel on stdin - so this ceiling is the same input limit`
       + ` is the one input limit this tool puts on every string it accepts, and a refusal echoes this value`
       + ` back verbatim, so a pattern this long would be printed whole by every answer and error that names`
       + ` it. Shorten the expression: no scope term makes a regular expression shorter, and one this long is`
@@ -850,6 +851,249 @@ function runEs(
     );
   });
 }
+
+// ---------------------------------------------------------------------------
+// ripgrep >= 16 scanning backend (stdin path lists via --in0 -)
+// ---------------------------------------------------------------------------
+const RG_MIN_VERSION = "16.0.0";
+type RgSource = "env" | "bundled" | "path";
+interface ResolvedRg {
+  command: string;
+  source: RgSource;
+}
+let resolvedRg: ResolvedRg | null = null;
+
+/** Resolve the rg executable: explicit env override, npm-bundled binary, then PATH. */
+export function resolveRipgrep(): ResolvedRg {
+  if (resolvedRg) return resolvedRg;
+  const envPath = (process.env.PI_EVERYTHING_RG ?? "").trim();
+  if (envPath !== "") {
+    resolvedRg = { command: envPath, source: "env" };
+    return resolvedRg;
+  }
+  const bundled = join(__dirname, "bin", `win32-${process.arch}`, "rg.exe");
+  if (existsSync(bundled)) {
+    resolvedRg = { command: bundled, source: "bundled" };
+    return resolvedRg;
+  }
+  resolvedRg = { command: "rg", source: "path" };
+  return resolvedRg;
+}
+
+function rgSourceLabel(r: ResolvedRg): string {
+  if (r.source === "env") return `PI_EVERYTHING_RG (${r.command})`;
+  if (r.source === "bundled") return `bundled rg (${r.command})`;
+  return "rg found on PATH";
+}
+
+const RG_INSTALL_HINT =
+  "Install ripgrep >= 16.0.0 with `winget install --id BurntSushi.ripgrep.MSVC --exact` or " +
+  "`choco install ripgrep`, or download the Windows zip from " +
+  "https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0 and make its rg.exe the one PATH " +
+  "resolves (or set PI_EVERYTHING_RG to its full path). If `where rg` still shows pi's managed " +
+  "old rg.exe first, replace that binary or move the 16.x folder earlier on PATH.";
+let rgRequirementError: string | null | undefined;
+
+function requireRipgrep(): void {
+  if (rgRequirementError !== undefined) {
+    if (rgRequirementError !== null) throw new Error(rgRequirementError);
+    return;
+  }
+  const cand = resolveRipgrep();
+  const label = rgSourceLabel(cand);
+  let problem: string | null = null;
+  try {
+    const r = spawnSync(cand.command, ["--version"], {
+      encoding: "utf-8",
+      windowsHide: true,
+      timeout: STATUS_VERSION_TIMEOUT_MS,
+    });
+    const m = /^ripgrep (\d+\.\d+\.\d+)/m.exec(String(r.stdout ?? ""));
+    if (r.error) {
+      problem = `everything_grep requires ripgrep >= ${RG_MIN_VERSION} for stdin path lists (--in0), ` +
+        `but ${label} could not start: ${r.error.message}. ${RG_INSTALL_HINT}`;
+    } else if (r.status !== 0 || !m) {
+      problem = `everything_grep requires ripgrep >= ${RG_MIN_VERSION} for stdin path lists (--in0), ` +
+        `but ${label} ${r.status !== 0 ? `exited ${r.status}` : "answered no version line"}. ${RG_INSTALL_HINT}`;
+    } else {
+      const [maj, min] = m[1].split(".").map(Number);
+      if (!(maj > 16 || (maj === 16 && min >= 0))) {
+        problem = `everything_grep requires ripgrep >= ${RG_MIN_VERSION} for stdin path lists (--in0); ` +
+          `${label} is ${m[1]}. ${RG_INSTALL_HINT}`;
+      }
+    }
+  } catch (err) {
+    problem = `everything_grep requires ripgrep >= ${RG_MIN_VERSION}, but probing ${label} failed: ` +
+      `${err instanceof Error ? err.message : String(err)}. ${RG_INSTALL_HINT}`;
+  }
+  rgRequirementError = problem;
+  if (problem !== null) throw new Error(problem);
+}
+
+function validateRipgrepPattern(pattern: string): void {
+  const r = spawnSync(resolveRipgrep().command, ["--no-config", "--json", "-e", pattern], {
+    input: "",
+    encoding: "utf-8",
+    windowsHide: true,
+    timeout: STATUS_VERSION_TIMEOUT_MS,
+  });
+  if (r.error) {
+    throw new Error(`Could not start rg: ${r.error.message}. Install/upgrade ripgrep >= ${RG_MIN_VERSION}.`);
+  }
+  if (r.status !== 0 && r.status !== 1) {
+    const detail = String(r.stderr ?? "").trim() || `rg rejected the pattern (exit ${r.status})`;
+    throw new Error(`Invalid pattern: ${pattern} — ${detail}. Patterns use ripgrep's default regex dialect; ` +
+      "pass literal=true to search this text literally.");
+  }
+}
+
+function probeFileForRg(abs: string, size: number): { utf16: boolean; trailingNewline: boolean; tailZero: boolean } {
+  let fd: number | null = null;
+  try {
+    fd = openSync(abs, "r");
+    const head = Buffer.alloc(2);
+    const hn = size >= 2 ? readSync(fd, head, 0, 2, 0) : 0;
+    const le = hn === 2 && head[0] === 0xff && head[1] === 0xfe;
+    const be = hn === 2 && head[0] === 0xfe && head[1] === 0xff;
+    const utf16 = le || be;
+    const tail = Buffer.alloc(2);
+    const take = Math.min(2, size);
+    const tn = take > 0 ? readSync(fd, tail, 0, take, size - take) : 0;
+    let trailingNewline = false;
+    let tailZero = false;
+    if (utf16) {
+      if (tn === 2) {
+        trailingNewline = le
+          ? tail[0] === 0x0a && tail[1] === 0x00
+          : tail[0] === 0x00 && tail[1] === 0x0a;
+      }
+    } else {
+      trailingNewline = tn > 0 && tail[tn - 1] === 0x0a;
+      tailZero = tn > 0 && tail[tn - 1] === 0x00;
+    }
+    return { utf16, trailingNewline, tailZero };
+  } catch {
+    return { utf16: false, trailingNewline: false, tailZero: false };
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+interface RgFileScan {
+  status: "ok" | "binary" | "missing" | "unreadable";
+  matches: number[];
+  lines: string[];
+  transcoded: boolean;
+}
+
+async function runRipgrepFile(
+  abs: string,
+  opts: {
+    pattern: string;
+    literal: boolean;
+    ignoreCase: boolean;
+    context: number;
+    maxCount: number;
+    fileSize: number;
+    summaryMode: boolean;
+    signal: AbortSignal | undefined;
+  },
+): Promise<RgFileScan> {
+  if (opts.signal?.aborted) throw new Error("everything_grep was cancelled while rg was running");
+  const probe = probeFileForRg(abs, opts.fileSize);
+  const args = [
+    "--no-config", "--json", "--threads", "1", "--max-depth", "0", "--in0", "-",
+    "--max-count", String(Math.max(1, opts.maxCount)),
+    ...(opts.literal ? ["-F"] : []),
+    ...(opts.ignoreCase ? ["-i"] : []),
+    ...(opts.context > 0 ? ["--context", String(opts.context)] : []),
+    "-e", opts.pattern,
+  ];
+  return await new Promise<RgFileScan>((resolve, reject) => {
+    const child = spawn(resolveRipgrep().command, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const out: Buffer[] = [];
+    const errBuf: Buffer[] = [];
+    let aborted = false;
+    let settled = false;
+    const onAbort = () => {
+      aborted = true;
+      child.kill();
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      opts.signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+    child.on("error", (err) => finish(() => reject(new Error(`Could not start rg: ${err.message}`))));
+    child.stdout.on("data", (d: Buffer) => out.push(d));
+    child.stderr.on("data", (d: Buffer) => errBuf.push(d));
+    child.stdin.on("error", () => { /* rg may close stdin after its own error */ });
+    child.stdin.end(Buffer.from(abs + "\0", "utf8"));
+    child.on("close", (code) => {
+      if (aborted || opts.signal?.aborted) return finish(() => reject(new Error("everything_grep was cancelled while rg was running")));
+      const stderrText = Buffer.concat(errBuf).toString("utf-8").trim();
+      if (code === null || code === 2) {
+        if (/No such file or directory|The system cannot find the file|os error 2/i.test(stderrText))
+          return finish(() => resolve({ status: "missing", matches: [], lines: [], transcoded: false }));
+        if (/Permission denied|Access is denied|os error 5|being used by another process|used by another process|os error 32|cannot access the file/i.test(stderrText))
+          return finish(() => resolve({ status: "unreadable", matches: [], lines: [], transcoded: false }));
+        return finish(() => reject(new Error(`rg failed for ${abs}: ${stderrText || `exit ${code}`}`)));
+      }
+      const text = Buffer.concat(out).toString("utf-8");
+      const lines: string[] = [];
+      const matches: number[] = [];
+      let binary = false;
+      let maxSeen = 0;
+      let summaryBytes: number | null = null;
+      for (const raw of text.split("\n")) {
+        if (!raw) continue;
+        let ev: any;
+        try {
+          ev = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        if (ev.type === "match" || ev.type === "context") {
+          const ln = Number(ev.data?.line_number);
+          if (!Number.isInteger(ln) || ln < 1) continue;
+          const lineField = ev.data?.lines;
+          let lineText =
+            typeof lineField?.text === "string"
+              ? lineField.text
+              : typeof lineField?.bytes === "string"
+                ? Buffer.from(lineField.bytes, "base64").toString("utf-8")
+                : "";
+          if (lineText.endsWith("\n")) lineText = lineText.slice(0, -1);
+          if (lineText.endsWith("\r")) lineText = lineText.slice(0, -1);
+          if (!opts.summaryMode) lines[ln - 1] = lineText;
+          if (ln > maxSeen) maxSeen = ln;
+          if (ev.type === "match" && matches.length < opts.maxCount) matches.push(ln);
+        } else if (ev.type === "end") {
+          const bo = ev.data?.binary_offset;
+          if (bo !== null && bo !== undefined) binary = true;
+        } else if (ev.type === "summary") {
+          const bs = ev.data?.stats?.bytes_searched;
+          if (typeof bs === "number") summaryBytes = bs;
+        }
+      }
+      if (probe.tailZero) binary = true;
+      if (!binary && matches.length === 0 && !probe.utf16 && opts.fileSize > 0
+        && summaryBytes !== null && summaryBytes < opts.fileSize) binary = true;
+      if (binary) return finish(() => resolve({ status: "binary", matches: [], lines: [], transcoded: false }));
+      if (!opts.summaryMode) {
+        lines.length = Math.max(lines.length, probe.trailingNewline ? maxSeen + 1 : maxSeen);
+      }
+      return finish(() => resolve({
+        status: "ok",
+        matches,
+        lines: opts.summaryMode ? [] : lines,
+        transcoded: probe.utf16,
+      }));
+    });
+  });
+}
 /** The FIRST term in this query that Everything can only evaluate here by scanning the whole index. This is
  *  the classifier the refusals already use, shared on purpose: until round 69 F-69-2 this site kept a SECOND
  *  copy of the pattern, and the two had drifted - the copy never knew the long date spellings or the coordinate
@@ -995,42 +1239,6 @@ function narrowingTermText(text: string): boolean {
   return scanTermOf(core) === null && !wholeIndexTerm(core);
 }
 
-/** The `|` splits at THIS level of one expression: outside quotes, and outside a `<...>` group, where a `>`
- *  glued to `word:` is a comparator and does not close the group (see comparatorGt). Any `<` opens a level
- *  here, including the one a function argument glues to `:` (`ext:<bin|txt>`): that `|` belongs to the
- *  function, so it must not be read as an alternative of this expression. */
-function topLevelAlternatives(text: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let inQuote = false;
-  let start = 0;
-  const spans = regexValueSpans(text);
-  let sp = 0;
-  for (let i = 0; i < text.length; i++) {
-    while (sp < spans.length && i >= spans[sp].end) sp++;
-    if (sp < spans.length && i >= spans[sp].start && i < spans[sp].end) continue;
-    const ch = text[i];
-    if (ch === '"') {
-      inQuote = !inQuote;
-      continue;
-    }
-    if (inQuote) continue;
-    if (ch === "<") {
-      depth++;
-      continue;
-    }
-    if (ch === ">" && depth > 0 && !comparatorGt(text, i)) {
-      depth--;
-      continue;
-    }
-    if (ch === "|" && depth === 0) {
-      out.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  out.push(text.slice(start));
-  return out;
-}
 
 /** One ANDed expression cut into its plain terms and its `<...>` groups (spans from groupsIn, so a function
  *  argument and a quoted `<` stay terms). */
@@ -2349,341 +2557,6 @@ export function csvRecords(text: string): string[] {
 }
 
 // ---------------------------------------------------------------------------
-// Regex dialect guard — JavaScript RegExp vs ripgrep (pi's builtin grep engine)
-// ---------------------------------------------------------------------------
-
-/** Index of the `]` closing the character class that opens at `open`; -1 when unterminated. A `]` in
- *  the first position is a literal member, so the scan starts past it. */
-function classEndIndex(pattern: string, open: number): number {
-  let j = open + 1;
-  if (pattern[j] === "^") j++;
-  if (pattern[j] === "]") j++;
-  for (; j < pattern.length; j++) {
-    if (pattern[j] === "\\") {
-      j++;
-      continue;
-    }
-    if (pattern[j] === "]") return j;
-  }
-  return -1;
-}
-
-/**
- * Constructs whose JavaScript RegExp meaning differs from ripgrep's. Both tools
- * take a `pattern` string, so an agent carries ripgrep syntax over and gets a
- * SILENTLY different answer. Measured 2026-11-04 on one file, pi's grep vs this
- * tool: `[[:alpha:]]` 46 rows / 1 row; `\p{L}` 46 / 0; `\Aclass` 1 / 0;
- * `EsStub22\z` 1 / 0; `(?i)Out` 22 / raw "Invalid group". The four silent ones are
- * rejected with the substitute named, and the flag case says what to use instead.
- * Round 27 added the same trap on the other side of the fence, all measured on this box with ripgrep
- * 15.1: `\b{start}` (ripgrep answers, JS reads \b plus the text "{start}"), `\k<name>`, `\N{DASH}` and
- * `\Q…\E` (ripgrep refuses, JS reads the letters), and `[a-b--c]`, where BOTH engines accept and
- * disagree - JS answers a b c 5 0 - and ripgrep answers only a b. Lookaround and backreferences are NOT
- * rejected: they work here, and it is ripgrep that refuses them.
- * Round 28 added the brace escapes: `\u{41}` now switches Unicode mode on (like `\p{...}`) so it answers
- * the letter A the way ripgrep does, and `\x{41}` is refused - JavaScript has no brace-hex spelling, and
- * without the flag both read as a letter plus a REPEAT COUNT (measured: 0 rows here, line 1 in ripgrep).
- * `\p{L}` itself is not rejected: Unicode mode turns on for it (patternNeedsUnicode).
- * Never consulted in literal mode, where the pattern is text, not a pattern.
- */
-export function patternDialectReject(pattern: string): string | null {
-  const JS =
-    "everything_grep: patterns are JavaScript RegExp, not ripgrep (pi's builtin grep) - ";
-  // Index of the `]` that closes the most recent `[` the scan met, or -1. A class body is a set of literal
-  // members in JavaScript AND in ripgrep, so the flag / named-group arms below must not fire inside one
-  // (round 175 F-175-02); everything above keeps firing there.
-  let classEnd = -1;
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === "\\") {
-      const next = pattern[i + 1];
-      if (next === undefined) break;
-      if ((next === "p" || next === "P") && pattern[i + 2] !== "{") {
-        // The construct is \p PLUS its argument: JavaScript reads "\pL" as the text "pL".
-        const arg = pattern[i + 2] ?? "";
-        // Echo the caller's OWN letter: `\PL` is the negated class, and answering it as `\pL` names a
-        // construct nobody typed and points it at the wrong brace form and the wrong plain class (round 175
-        // - the self-naming contract case 159 enforces for every other interpolating branch).
-        return `${JS}\\${next}${arg} matches the literal text "${next}${arg}", not a Unicode class. ` +
-          `Write \\${next}{...} (Unicode mode turns on by itself) or a plain class like ` +
-          `${next === "P" ? "[^A-Za-z]" : "[A-Za-z]"}.`;
-      }
-      if (next === "x" && pattern[i + 2] === "{")
-        return `${JS}JavaScript has no \\x{...} brace-hex spelling: \\x before "{" reads as the letter ` +
-          `x plus a repeat count, which asks for repeats nobody asked for. Write \\x41, or \\u{41} - ` +
-          `that brace form works and turns Unicode mode on by itself.`;
-      if (next === "A")
-        return `${JS}\\A matches the letter "A" here. Patterns apply to ONE LINE at a time, so ^ is already the start-of-line anchor.`;
-      if (next === "z" || next === "Z")
-        return `${JS}\\${next} matches the letter "${next}" here. $ is already the end-of-line anchor, because patterns apply to one line.`;
-      if (next === "G")
-        // Measured 2026-11-05 through the deployed tool: `\Gbeta` answered "0 matches in 0 files" on a
-        // corpus holding the text beta, because JavaScript reads `\G` as the letter G. ripgrep's \G is
-        // the end-of-previous-match anchor and has no JavaScript spelling at all, so there is nothing to
-        // rewrite it to - the only honest answer is a refusal.
-        return `${JS}\\G matches the letter "G" here. JavaScript has no previous-match anchor: patterns ` +
-          `apply to ONE LINE at a time, so ^ and $ are the only anchors.`;
-      if ((next === "b" || next === "B") && pattern[i + 2] === "{") {
-        // Round 112 F-112-1: this branch served ONE sentence for both letters, so `\B{end}` was told it had
-        // typed `\b{start}` and that JavaScript would read "a word boundary". Both halves were false for `\B`:
-        // JavaScript's `\B` is the NON-word boundary, and `\B{...}` is not a ripgrep assertion either - measured
-        // 2026-11-05 through pi's own builtin grep, which dies on `\B{end}the` with "error: repetition quantifier
-        // expects a valid decimal" while it answers `\b{start}the` (2 rows in docs/extensions.md).
-        const asserted = /^\\[bB]\{[^}]*\}/.exec(pattern.slice(i))?.[0] ?? `\\${next}{...}`;
-        if (next === "b")
-          return `${JS}${asserted} is a ripgrep boundary assertion; JavaScript reads it as a word ` +
-            `boundary followed by the literal text "${pattern.slice(i + 2)}". Use \\b, or the builtin ` +
-            `grep tool for \\b{...}.`;
-        return `${JS}${asserted} is a boundary assertion in NEITHER engine: the builtin grep tool refuses ` +
-          `it ("repetition quantifier expects a valid decimal") and JavaScript reads \\B as the NON-word ` +
-          `boundary followed by the literal text "${pattern.slice(i + 2)}". Use \\B, or \\b{start} / ` +
-          `\\b{end} in the builtin grep tool.`;
-      }
-      if (next === "N" && pattern[i + 2] === "{")
-        return `${JS}there is no \\N{NAME} escape: this reads as the literal text ` +
-          `"N${pattern.slice(i + 2)}". Write the character itself, or \\p{...} for a class.`;
-      if (next === "Q")
-        return `${JS}\\Q...\\E (quote-literally) is not JavaScript syntax: it reads as the letters ` +
-          `Q and E. Pass literal:true to search text exactly.`;
-      if (next === "k" && pattern[i + 2] === "<") {
-        const ref = /^\\k<([^>]*)>/.exec(pattern.slice(i));
-        const name = ref ? ref[1] : "";
-        // The caller's own capture goes INSIDE this source, so it can be an invalid regex: `\k<(>` made
-        // `new RegExp` throw "Unterminated group" and, because the guard runs outside the compile `try`,
-        // that raw engine message - quoting a pattern nobody typed, no house prefix, none of the guidance
-        // the compile-error path appends - was the answer (round 175 F-175-03). A group name this engine
-        // cannot read is simply a group that is not defined.
-        let groupDefined = false;
-        try {
-          groupDefined = new RegExp(`\\(\\?<${name}[>=]`).test(pattern);
-        } catch {
-          groupDefined = false;
-        }
-        if (!groupDefined)
-          return `${JS}\\k<${name}> backreferences a named group this pattern never defines, so ` +
-            `JavaScript reads it as the literal text "k<${name}>". Define (?<${name}>...) first, or ` +
-            `pass literal:true.`;
-      }
-      i++; // an escaped character is never a construct
-      continue;
-    }
-    if (ch === "[" && pattern.startsWith("[[:", i)) {
-      // Round 112 F-112-2: this body said "[[:alpha:]] ... one of [ : a l p h then ]" for EVERY POSIX
-      // spelling, so a caller who typed `[[:digit:]]` was told about the wrong letters - a refusal that
-      // describes a construct nobody passed. The name and the letter set are now taken from the caller's
-      // own class, which for `alpha` renders the letters the old sentence hand-typed.
-      // The name sits BETWEEN the two colons, so the closing is `:]]`: a first draft that captured up to `]]`
-      // rendered `[[:digit::]]` with a colon among the letters, and a capture that excluded the colon failed to
-      // match at all and fell back to quoting raw text. An unparseable `[[:` fragment is quoted verbatim instead
-      // of being re-spelled - the whole point of the branch is to never name a construct nobody typed.
-      const clsMatch = /^\[\[:([A-Za-z]+):\]\]/.exec(pattern.slice(i));
-      const raw = pattern.slice(i, i + 12);
-      const cls = clsMatch ? clsMatch[1] : raw;
-      const shown = clsMatch ? `[[:${cls}:]]` : cls;
-      const members = [...new Set(cls.split(""))].join(" ");
-      // Round 175 F-175-05: for an unparseable `[[:` fragment this sentence called `[`, `]`, `:` and every
-      // other punctuation mark LETTERS (driven: `the letters "[ : a l p h ] x"`) and cut the fragment at 12
-      // characters without saying so. A parseable class name really is a set of letters; a raw fragment is a
-      // set of characters, and the cut is named when the fragment runs past the window.
-      const noun = clsMatch ? "letters" : "characters";
-      const cut = clsMatch || pattern.length <= i + 12 ? "" : " (the first 12 characters of it)";
-      return `${JS}${shown} is not a POSIX class - JavaScript reads its brackets, its colon and the ` +
-        `${noun} "${members}" as ORDINARY class members, so it answers where nothing was asked${cut}. ` +
-        `Write the class out ([A-Za-z] for letters, [0-9] for digits), or the builtin grep tool for ` +
-        `ripgrep syntax.`;
-    }
-    if (ch === "[" && !pattern.startsWith("[[:", i)) {
-      // The NESTED POSIX spelling. `[a[:alpha:]]` is `a` plus every letter to ripgrep and PCRE; to
-      // JavaScript the class ENDS at the first `]`, so it is the members a [ : l p h followed by a literal
-      // `]` - driven round 175 F-175-04, it answered one fixture line and nothing else, the silent
-      // different-set answer this guard exists to refuse. Only a class that does NOT start `[[:` reaches
-      // here, so the one-character difference between the two spellings stays the only thing telling them
-      // apart, and a bare `[:alpha:]` (literal members in BOTH engines, driven: it answers) is left alone.
-      const nested = /^\[[^\]]*\[:([A-Za-z]+):\]/.exec(pattern.slice(i));
-      if (nested) {
-        // The match stops at the class's own closing bracket, because that is where JAVASCRIPT's class
-        // stops; the caller's spelling keeps one more `]`. The refusal must name what was TYPED (the
-        // principle of the branch above), so the echo carries the trailing bracket too.
-        const typed = nested[0] + (pattern[i + nested[0].length] === "]" ? "]" : "");
-        const nset = [...new Set(nested[1].split(""))].join(" ");
-        return `${JS}${typed} nests a POSIX class inside a larger one: ripgrep and PCRE read that as ` +
-          `"${nset}" mixed with the rest of the set, but JavaScript ends the class at the first "]" and ` +
-          `reads its brackets, its colon and the letters "${nset}" as ORDINARY members, then matches a ` +
-          `literal "]" after it. Put the class on its own as [[:${nested[1]}:]] - and if you meant those ` +
-          `characters themselves, escape the brackets or pass literal:true.`;
-      }
-    }
-    if (ch === "[") {
-      const close = classEndIndex(pattern, i);
-      const body = close > i ? pattern.slice(i + 1, close) : "";
-      if (body.includes("--"))
-        return `${JS}inside a class -- is a RANGE from "-" to the next character, not set ` +
-          `difference: ${pattern.slice(i, close + 1)} also matches every character from - up to ` +
-          `its end (digits and punctuation included), where ripgrep 15 answers only the ranges ` +
-          `before it. Write the set out, spell the dash as \\x2d if you really want that range, ` +
-          `or exclude with [^...].`;
-      // Remember where this class body ends so the arms below can see that a `(` they meet inside it is a
-      // member and not a flag group (round 175 F-175-02). JavaScript classes do not nest, so one extent is
-      // enough; an unterminated `[` keeps -1 and everything after it stays guard-visible.
-      classEnd = close > i ? close : -1;
-    }
-    // Inside a class body, `(` and `?` are ORDINARY members in every engine this tool faces: `[(?i)]` is
-    // the four characters ( ? i ) in JavaScript AND in ripgrep/PCRE, so there is no flag group and no
-    // named-group marker in there to refuse. Round 175 F-175-02 drove `[(?i)]` being refused with "for
-    // case-insensitive search pass ignoreCase:true" - advice about a flag the caller's pattern never
-    // contained, and no rows for a pattern that asks for four ordinary characters. The `\pL` and anchor
-    // arms are ABOVE this line and still fire inside a body, because JavaScript's identity escape there
-    // silently answers a letter (driven: `[\pL]`), which is exactly the over-match the guard exists to stop.
-    if (i < classEnd) continue;
-    if (ch === "(" && pattern.startsWith("(?P<", i))
-      return `${JS}a named group is (?<name>...), not (?P<name>...).`;
-    if (ch === "(") {
-      const flag = /^\(\?([-imsux]+)([:)])/.exec(pattern.slice(i, i + 8));
-      if (flag) {
-        const instead: string[] = [];
-        if (flag[1].includes("i"))
-          instead.push("for case-insensitive search pass ignoreCase:true");
-        if (flag[1].includes("s"))
-          // The scan hands the pattern ONE LINE at a time, so a line terminator is never in the
-          // string being tested: `.` already covers a whole line and `[\s\S]` buys nothing over it
-          // (measured 2026-11-06: `behave.as` and `behave[\s\S]as` both answered 0 matches across the
-          // break between two lines, while `behave` alone answered 2).
-          instead.push('nothing crosses a newline here - the scan is one line at a time, so "." and '
-            + "[\\s\\S] match exactly the same text");
-        if (flag[1].includes("m"))
-          instead.push("^ and $ are already line bounds (one line at a time)");
-        if (flag[1].includes("x")) instead.push("there is no free-spacing mode");
-        if (flag[1].includes("u"))
-          instead.push("Unicode mode turns on by itself for \\p{...}");
-        return `${JS}${flag[0]} is not JavaScript syntax. ${instead.join("; ")}.`;
-      }
-    }
-  }
-  return null;
-}
-
-/** True when the pattern uses a Unicode property class, which JavaScript only
- *  understands in `u` mode. `\\p{` (an escaped backslash) stays text. */
-export function patternNeedsUnicode(pattern: string): boolean {
-  for (let i = 0; i < pattern.length; i++) {
-    if (pattern[i] !== "\\") continue;
-    const next = pattern[i + 1];
-    // \p{...} and \u{...} are brace forms only Unicode mode understands. Without the flag
-    // JavaScript reads \u{41} as the letter u and a repeat count of 41, so it answers nothing (or
-    // "uu" for \u{2}) where ripgrep answers the character A.
-    if (pattern[i + 2] === "{" && (next === "p" || next === "P" || next === "u")) return true;
-    i++;
-  }
-  return false;
-}
-
-/** Refuse the textbook catastrophic-backtracking shape: a quantified group whose own body also
- *  carries a repeating quantifier (`(a+)+`, `(a*)*`, `(a+){2,}`). JS RegExp is synchronous and cannot
- *  be interrupted mid-line, so this pre-compile structural guard closes the measured hazard; an
- *  ambiguous alternation such as `(a|aa)+` remains the documented residual risk. */
-export function patternRedosReject(pattern: string): string | null {
-  const stack: Array<{ hasQuantifier: boolean }> = [{ hasQuantifier: false }];
-  let justClosedQuantifiedBody = false;
-  let i = 0;
-  const reject = () => `Invalid pattern: ${pattern} — nested quantifiers (a quantified group whose body also repeats) can backtrack catastrophically; simplify the expression by removing one quantifier or replacing the inner repeat with a character class.`;
-  while (i < pattern.length) {
-    const ch = pattern[i];
-    if (ch === "\\") {
-      justClosedQuantifiedBody = false;
-      i += 2;
-      continue;
-    }
-    if (ch === "[") {
-      justClosedQuantifiedBody = false;
-      const end = classEndIndex(pattern, i);
-      i = end === -1 ? pattern.length : end + 1;
-      continue;
-    }
-    if (ch === "(") {
-      justClosedQuantifiedBody = false;
-      stack.push({ hasQuantifier: false });
-      i++;
-      // `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!` and `(?<name>` use `?` as group syntax, not a quantifier.
-      if (pattern[i] === "?") i++;
-      continue;
-    }
-    if (ch === ")") {
-      if (stack.length > 1) {
-        const closed = stack.pop()!;
-        const parent = stack[stack.length - 1];
-        if (closed.hasQuantifier) {
-          parent.hasQuantifier = true;
-          justClosedQuantifiedBody = true;
-        } else {
-          justClosedQuantifiedBody = false;
-        }
-      } else {
-        justClosedQuantifiedBody = false;
-      }
-      i++;
-      continue;
-    }
-    let qLen = 0;
-    let dangerous = false;
-    let repeats = false;
-    if (ch === "*" || ch === "+") {
-      qLen = 1;
-      dangerous = true;
-      repeats = true;
-    } else if (ch === "?") {
-      qLen = 1;
-      repeats = true;
-    } else if (ch === "{") {
-      let j = i + 1;
-      let digitsBefore = 0;
-      while (j < pattern.length && pattern[j] >= "0" && pattern[j] <= "9") { j++; digitsBefore++; }
-      let hasComma = false;
-      let digitsAfter = 0;
-      if (pattern[j] === ",") {
-        hasComma = true;
-        j++;
-        while (j < pattern.length && pattern[j] >= "0" && pattern[j] <= "9") { j++; digitsAfter++; }
-      }
-      if ((digitsBefore > 0 || (hasComma && digitsAfter > 0)) && pattern[j] === "}") {
-        const body = pattern.slice(i + 1, j);
-        const parts = body.split(",");
-        const maxPart = parts.length > 1 ? parts[1] : "";
-        const max = maxPart === "" ? undefined : Number(maxPart);
-        const unbounded = parts.length > 1 && maxPart === "";
-        const fixedOne = parts.length === 1 && Number(parts[0]) <= 1;
-        dangerous = unbounded || (max !== undefined && max > 1);
-        repeats = !fixedOne;
-        qLen = j - i + 1;
-      }
-    }
-    if (qLen > 0) {
-      if (justClosedQuantifiedBody && dangerous) return reject();
-      if (repeats) stack[stack.length - 1].hasQuantifier = true;
-      justClosedQuantifiedBody = false;
-      i += qLen;
-      continue;
-    }
-    justClosedQuantifiedBody = false;
-    i++;
-  }
-  return null;
-}
-
-/** True when the pattern compiles WITHOUT the u flag it was given: that flag comes from
- *  patternNeedsUnicode, never from the caller, so an "Invalid escape" from Unicode mode is ours to
- *  explain (measured: \p{L}\- is a SyntaxError with u and answers fine without it and in ripgrep).
- *  The no-u compile is only ever consulted on an error path, never to pick the mode. */
-function unicodeFlagIsOurs(pattern: string, flags: string): boolean {
-  if (!flags.includes("u")) return false;
-  try {
-    new RegExp(pattern, flags.replace("u", ""));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // ES list fetch — shared by everything_search and everything_grep
 // ---------------------------------------------------------------------------
 
@@ -2728,6 +2601,132 @@ function prepareEsQuery(query: string): EsQueryPrep {
   return { esQuery, escapeWarning: warning };
 }
 
+// ---------------------------------------------------------------------------
+// Query IR — one lexical pass behind every query analysis
+// ---------------------------------------------------------------------------
+interface QueryTermIR {
+  text: string;
+  raw: string;
+  start: number;
+  end: number;
+  regexValue: boolean;
+}
+interface QueryGroupIR {
+  start: number;
+  close: number;
+}
+interface QueryIR {
+  query: string;
+  terms: QueryTermIR[];
+  regexSpans: Array<{ start: number; end: number }>;
+  atoms: string[];
+  pipes: number[];
+  topPipes: number[];
+  groups: QueryGroupIR[];
+}
+const QUERY_IR_CACHE_MAX = 64;
+const queryIrCache = new Map<string, QueryIR>();
+
+export function lexQuery(query: string): QueryIR {
+  const cached = queryIrCache.get(query);
+  if (cached) return cached;
+
+  const terms: QueryTermIR[] = [];
+  const regexSpans: Array<{ start: number; end: number }> = [];
+  let inQuotes = false;
+  let i = 0;
+  while (i < query.length) {
+    while (i < query.length && !inQuotes && /\s/.test(query[i])) i++;
+    if (i >= query.length) break;
+    const start = i;
+    let cur = "";
+    while (i < query.length) {
+      const ch = query[i];
+      if (ch === '"') {
+        // Drop exactly ONE trailing backslash before a closing quote: path:"C:\x\" differs from
+        // path:"C:\x\\" (README 'Quoted values and -argv'). The raw span keeps the original text.
+        if (inQuotes && cur.endsWith("\\")) cur = cur.slice(0, -1);
+        inQuotes = !inQuotes;
+        cur += ch;
+        i++;
+        continue;
+      }
+      if (/\s/.test(ch) && !inQuotes) break;
+      cur += ch;
+      i++;
+    }
+    if (cur !== "") {
+      const regexValue = /^regex:\S/i.test(cur);
+      terms.push({ text: cur, raw: query.slice(start, i), start, end: i, regexValue });
+      if (regexValue) regexSpans.push({ start, end: i });
+    }
+  }
+
+  const atoms: string[] = [];
+  const pipes: number[] = [];
+  const topPipes: number[] = [];
+  const stack: number[] = [];
+  const closeByStart = new Map<number, number>();
+  const candidateStarts: number[] = [];
+  let cur = "";
+  const flush = () => {
+    if (cur !== "") {
+      atoms.push(cur);
+      cur = "";
+    }
+  };
+  let sp = 0;
+  let inQuote = false;
+  for (let j = 0; j < query.length; j++) {
+    while (sp < regexSpans.length && j >= regexSpans[sp].end) sp++;
+    if (sp < regexSpans.length && j >= regexSpans[sp].start && j < regexSpans[sp].end) {
+      cur += query.slice(j, regexSpans[sp].end);
+      j = regexSpans[sp].end - 1;
+      continue;
+    }
+    const ch = query[j];
+    if (ch === '"') {
+      inQuote = !inQuote;
+      cur += ch;
+      continue;
+    }
+    if (!inQuote) {
+      if (ch === "<") {
+        stack.push(j);
+        if (query[j - 1] !== ":") candidateStarts.push(j);
+        cur += ch;
+        continue;
+      }
+      if (ch === ">" && stack.length > 0 && !comparatorGt(query, j)) {
+        const opener = stack.pop()!;
+        closeByStart.set(opener, j);
+        cur += ch;
+        continue;
+      }
+      if (ch === "|" && stack.length === 0) {
+        flush();
+        if (atoms.length > 0) pipes.push(atoms.length - 1);
+        topPipes.push(j);
+        continue;
+      }
+      if (stack.length === 0 && /\s/.test(ch)) {
+        flush();
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  flush();
+  const groups: QueryGroupIR[] = candidateStarts.map((start) => ({
+    start,
+    close: closeByStart.get(start) ?? -1,
+  }));
+  const ir: QueryIR = { query, terms, regexSpans, atoms, pipes, topPipes, groups };
+  if (queryIrCache.size >= QUERY_IR_CACHE_MAX) queryIrCache.clear();
+  queryIrCache.set(query, ir);
+  return ir;
+}
+
 // es.exe treats each command-line argument as ONE search; separate
 // arguments are ANDed server-side. A single argument containing spaces is
 // evaluated as a phrase (literal substring) — verified 2026-09-12
@@ -2740,43 +2739,80 @@ function prepareEsQuery(query: string): EsQueryPrep {
 // intact. Deleting them — the old behaviour — made every spaced function value
 // unspeakable: the term reached the server as `ancestor:C:\Program Files`, where
 // Everything ends the function argument at the space and the search returns 0.
-function splitQueryTerms(q: string): string[] {
-  const terms: string[] = [];
-  let cur = "";
-  let inQuotes = false;
-  let has = false;
-  const push = () => {
-    if (has && cur !== "") terms.push(cur);
-    cur = "";
-    has = false;
-  };
-  for (const ch of q) {
-    if (ch === '"') {
-      // `path:` is a SUBSTRING test on the full path, so a quoted value that reaches
-      // Everything WITH a trailing backslash can only match at a directory separator -
-      // which is exactly the ancestor: set: path:"C:\Program Files" = 3,181 vs the same
-      // value with the trailing backslash = 1,961 = ancestor:"C:\Program Files" (the
-      // 1,220 excess is the C:\Program Files (x86) subtree). Only ONE backslash is
-      // dropped, so "…\" and "…\\" are different queries - write quoted paths with no
-      // trailing backslash. The drop lives HERE, in splitQueryTerms; no upstream layer
-      // removes a separator (an ext:exe drive-root query is identical for "C:", "C:\"
-      // and "C:\\" - see README).
-      if (inQuotes && cur.endsWith("\\")) cur = cur.slice(0, -1);
-      inQuotes = !inQuotes;
-      cur += ch;
-      has = true;
-      continue;
-    }
-    if (ch.trim() === "" && !inQuotes) {
-      push();
-      continue;
-    }
-    cur += ch;
-    has = true;
-  }
-  push();
-  return terms;
+export function splitQueryTerms(q: string): string[] {
+  return lexQuery(q).terms.map((t) => t.text);
 }
+
+/** Raw spans of glued regex:<value> terms. Their `|`, `<`, `>` and parens are regex grammar, not
+ * Everything joins or groups; queryAtoms/topLevelAlternatives/groupsIn skip them as opaque spans. */
+export function regexValueSpans(text: string): Array<{ start: number; end: number }> {
+  return lexQuery(text).regexSpans.map((s) => ({ start: s.start, end: s.end }));
+}
+
+/** The `|` splits at THIS level of one expression: outside quotes, and outside a `<...>` group, where a `>`
+ *  glued to `word:` is a comparator and does not close the group (see comparatorGt). Any `<` opens a level
+ *  here, including the one a function argument glues to `:` (`ext:<bin|txt>`): that `|` belongs to the
+ *  function, so it must not be read as an alternative of this expression. */
+export function topLevelAlternatives(text: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  for (const p of lexQuery(text).topPipes) {
+    out.push(text.slice(start, p));
+    start = p + 1;
+  }
+  out.push(text.slice(start));
+  return out;
+}
+
+export function queryAtoms(query: string): { atoms: string[]; pipes: number[] } {
+  const ir = lexQuery(query);
+  return { atoms: ir.atoms.slice(), pipes: ir.pipes.slice() };
+}
+
+/**
+ * Every `<...>` group in the query, left to right, exactly as typed. Three guards, shared by both group
+ * notes: a `<` glued to a `:` is a FUNCTION ARGUMENT (`ext:<bin|txt>` = 38,457 = bin + txt, so OR does work
+ * there, while `ext:<bin |>` answers 0), a `<` inside a quoted literal is a name character, and when
+ * `patternIndex === 0` the first whitespace term is the engine's regex pattern, where `<`, `>` and `|` are
+ * pattern characters, so a group inside that term is not grammar.
+ *
+ * An UNCLOSED `<` runs to the end of the query (Everything closes it there) and a group nested inside it is
+ * STILL grammar, so the scan does not stop at an unclosed group (measured 2026-11-05:
+ * `<<ancestor:"…answertrim" |>` answered 3,778,027 - the whole index, reached through the INNER group's
+ * empty alternative - with no note at all, because a scan that stops at the unclosed outer group never looks
+ * inside it; the same query with the outer group closed reports the inner one).
+ */
+export function groupsIn(
+  query: string,
+  patternIndex = -1,
+): Array<{ body: string; end: number; start: number; text: string }> {
+  const ir = lexQuery(query);
+  let patStart = -1;
+  let patEnd = -1;
+  if (patternIndex === 0) {
+    const pat = ir.terms[0]?.text ?? "";
+    if (pat !== "") {
+      patStart = query.indexOf(pat);
+      patEnd = patStart + pat.length;
+    }
+  }
+  const out: Array<{ body: string; end: number; start: number; text: string }> = [];
+  const MAX_GROUPS = 128;
+  for (const g of ir.groups) {
+    if (patStart >= 0 && g.start >= patStart && g.start < patEnd) continue;
+    const bodyEnd = g.close === -1 ? query.length : g.close;
+    const end = bodyEnd + 1;
+    out.push({
+      body: query.slice(g.start + 1, bodyEnd),
+      end,
+      start: g.start,
+      text: query.slice(g.start, end),
+    });
+    if (out.length >= MAX_GROUPS) break;
+  }
+  return out;
+}
+
 
 /**
  * es.exe parses every argv element that begins with `-` as a SWITCH, so a search term that starts
@@ -3423,7 +3459,7 @@ function renderGrepGroupEntries(
     // group because it would advertise an anchored row that is not one.
     // The anchored arm escapes control characters inside formatAnchoredLine; this arm renders
     // `display` straight, so it escapes here. A BOM'd UTF-16 file can carry a real control character
-    // into a row: decodeForScan checks the BOM BEFORE the NUL rule, so such a file is transcoded and
+    // into a row: the UTF-16 BOM probe marks such a file transcoded, so it is searched and
     // searched rather than skipped, and its control chars arrive in the decoded text intact.
     const rendered = escapeControlCharsForDisplay(display);
     out.push(
@@ -3904,34 +3940,6 @@ function regexPatternTermIndex(params: { regex?: boolean }, query: string): numb
   return -1;
 }
 
-/** Raw spans of glued regex:<value> terms. Their `|`, `<`, `>` and parens are regex grammar, not
- * Everything joins or groups; queryAtoms/topLevelAlternatives/groupsIn skip them as opaque spans. */
-function regexValueSpans(text: string): Array<{ start: number; end: number }> {
-  const spans: Array<{ start: number; end: number }> = [];
-  let inQuotes = false;
-  let i = 0;
-  while (i < text.length) {
-    while (i < text.length && !inQuotes && /\s/.test(text[i])) i++;
-    if (i >= text.length) break;
-    const start = i;
-    let cur = "";
-    while (i < text.length) {
-      const ch = text[i];
-      if (ch === '"') {
-        if (inQuotes && cur.endsWith("\\")) cur = cur.slice(0, -1);
-        inQuotes = !inQuotes;
-        cur += ch;
-        i++;
-        continue;
-      }
-      if (/\s/.test(ch) && !inQuotes) break;
-      cur += ch;
-      i++;
-    }
-    if (cur !== "" && /^regex:\S/i.test(cur)) spans.push({ start, end: i });
-  }
-  return spans;
-}
 
 /** Pipes inside the first whitespace term when that term is handed to `-regex`. */
 function patternPipeCount(query: string, patternIndex: number): number {
@@ -4000,50 +4008,6 @@ function comparatorGt(query: string, i: number): boolean {
   return word.length > 0 && COMPARATOR_ARG_FUNCTIONS.test(`${word}:`);
 }
 
-function queryAtoms(query: string): { atoms: string[]; pipes: number[] } {
-  const atoms: string[] = [];
-  const pipes: number[] = [];
-  const spans = regexValueSpans(query);
-  let sp = 0;
-  let depth = 0;
-  let inQuote = false;
-  let cur = "";
-  const flush = () => {
-    if (cur !== "") {
-      atoms.push(cur);
-      cur = "";
-    }
-  };
-  for (let i = 0; i < query.length; i++) {
-    while (sp < spans.length && i >= spans[sp].end) sp++;
-    if (sp < spans.length && i >= spans[sp].start && i < spans[sp].end) {
-      cur += query.slice(i, spans[sp].end);
-      i = spans[sp].end - 1;
-      continue;
-    }
-    const ch = query[i];
-    if (ch === '"') {
-      inQuote = !inQuote;
-      cur += ch;
-      continue;
-    }
-    if (!inQuote) {
-      if (ch === "<") depth++;
-      else if (ch === ">" && depth > 0 && !comparatorGt(query, i)) depth--;
-      else if (ch === "|" && depth === 0) {
-        flush();
-        if (atoms.length > 0) pipes.push(atoms.length - 1);
-        continue;
-      } else if (depth === 0 && /\s/.test(ch)) {
-        flush();
-        continue;
-      }
-    }
-    cur += ch;
-  }
-  flush();
-  return { atoms, pipes };
-}
 
 /**
  * The text of the first `<...>` group in `query` whose alternatives include one with NOTHING in it; null if none.
@@ -4076,70 +4040,6 @@ function groupBranchTexts(content: string): string[] {
   return topLevelAlternatives(content);
 }
 
-/**
- * Every `<...>` group in the query, left to right, exactly as typed. Three guards, shared by both group
- * notes: a `<` glued to a `:` is a FUNCTION ARGUMENT (`ext:<bin|txt>` = 38,457 = bin + txt, so OR does work
- * there, while `ext:<bin |>` answers 0), a `<` inside a quoted literal is a name character, and when
- * `patternIndex === 0` the first whitespace term is the engine's regex pattern, where `<`, `>` and `|` are
- * pattern characters, so a group inside that term is not grammar.
- *
- * An UNCLOSED `<` runs to the end of the query (Everything closes it there) and a group nested inside it is
- * STILL grammar, so the scan does not stop at an unclosed group (measured 2026-11-05:
- * `<<ancestor:"…answertrim" |>` answered 3,778,027 - the whole index, reached through the INNER group's
- * empty alternative - with no note at all, because a scan that stops at the unclosed outer group never looks
- * inside it; the same query with the outer group closed reports the inner one).
- */
-function groupsIn(
-  query: string,
-  patternIndex = -1,
-): Array<{ body: string; end: number; start: number; text: string }> {
-  const out: Array<{ body: string; end: number; start: number; text: string }> = [];
-  let patStart = -1;
-  let patEnd = -1;
-  if (patternIndex === 0) {
-    const pat = splitQueryTerms(query)[0] ?? "";
-    if (pat !== "") {
-      patStart = query.indexOf(pat);
-      patEnd = patStart + pat.length;
-    }
-  }
-  const spans = regexValueSpans(query);
-  let sp = 0;
-  const stack: number[] = [];
-  const candidates: number[] = [];
-  // A structural bound on how many group bodies the note builders materialize. A legal query can
-  // nest thousands of unclosed `<`; every group's body would otherwise hold the whole suffix and
-  // make the note phase quadratic in memory. The query es.exe receives is untouched.
-  const MAX_GROUPS = 128;
-  const closeByStart = new Map<number, number>();
-  let inQuote = false;
-  for (let i = 0; i < query.length; i++) {
-    while (sp < spans.length && i >= spans[sp].end) sp++;
-    if (sp < spans.length && i >= spans[sp].start && i < spans[sp].end) continue;
-    const ch = query[i];
-    if (ch === '"') {
-      inQuote = !inQuote;
-      continue;
-    }
-    if (inQuote) continue;
-    if (ch === "<") {
-      stack.push(i);
-      if (query[i - 1] !== ":" && !(patStart >= 0 && i >= patStart && i < patEnd) && candidates.length < MAX_GROUPS) candidates.push(i);
-      continue;
-    }
-    if (ch === ">" && stack.length > 0 && !comparatorGt(query, i)) {
-      const opener = stack.pop()!;
-      closeByStart.set(opener, i);
-    }
-  }
-  for (const start of candidates) {
-    const close = closeByStart.get(start) ?? -1;
-    const bodyEnd = close === -1 ? query.length : close;
-    const end = bodyEnd + 1;
-    out.push({ body: query.slice(start + 1, bodyEnd), end, start, text: query.slice(start, end) });
-  }
-  return out;
-}
 
 function emptyGroupBranch(query: string, patternIndex = -1): string | null {
   for (const g of groupsIn(query, patternIndex)) {
@@ -5180,6 +5080,53 @@ const SEARCH_DESCRIPTION =
   "never reads past the first 2000 matches, so offset stops there. Windows only.";
 
 // ---------------------------------------------------------------------------
+// Tool answer/details builders
+// ---------------------------------------------------------------------------
+function textAnswer<T>(text: string, details: T) {
+  return { content: [{ type: "text" as const, text }], details };
+}
+
+type SearchDetails = {
+  query: string; esQuery: string; total: number | null; shown: number; offset: number;
+  withDetails: boolean; columns: string[]; totalSizeBytes: number | null;
+  totalSizeNote: string | null; countSkippedTerm: string | null;
+  csvFallback: boolean; truncated: boolean; countOnlyIgnored: string[];
+};
+type GrepDetails = {
+  pattern: string; query: string | null; esQuery: string; candidatesTotal: number | null;
+  candidatesScanned: number; candidatesNotScanned: number; matches: number; files: number;
+  skippedBinary: number; skippedMissing: number; skippedUnreadable: number; skippedDir: number;
+  skippedBig: number; perFileCapApplied: boolean; budgetStopped: boolean;
+  answerCapTrimmedFiles: number; answerCapTrimmedLines: number; budgetCutLines: number;
+  budgetDroppedGroups: number;
+};
+function searchDetails(
+  d: Pick<SearchDetails, "query" | "esQuery" | "total" | "offset" | "columns"> & Partial<SearchDetails>,
+): SearchDetails {
+  return {
+    query: d.query, esQuery: d.esQuery, total: d.total, offset: d.offset, columns: d.columns,
+    shown: d.shown ?? 0, withDetails: d.withDetails ?? false, totalSizeBytes: d.totalSizeBytes ?? null,
+    totalSizeNote: d.totalSizeNote === undefined ? "no -get-total-size call was made" : d.totalSizeNote,
+    countSkippedTerm: d.countSkippedTerm ?? null, csvFallback: d.csvFallback ?? false,
+    truncated: d.truncated ?? false, countOnlyIgnored: d.countOnlyIgnored ?? [],
+  };
+}
+function grepDetails(
+  d: Pick<GrepDetails, "pattern" | "query" | "esQuery" | "candidatesTotal"> & Partial<GrepDetails>,
+): GrepDetails {
+  return {
+    pattern: d.pattern, query: d.query, esQuery: d.esQuery, candidatesTotal: d.candidatesTotal,
+    candidatesScanned: d.candidatesScanned ?? 0, candidatesNotScanned: d.candidatesNotScanned ?? 0,
+    matches: d.matches ?? 0, files: d.files ?? 0, skippedBinary: d.skippedBinary ?? 0,
+    skippedMissing: d.skippedMissing ?? 0, skippedUnreadable: d.skippedUnreadable ?? 0,
+    skippedDir: d.skippedDir ?? 0, skippedBig: d.skippedBig ?? 0,
+    perFileCapApplied: d.perFileCapApplied ?? false, budgetStopped: d.budgetStopped ?? false,
+    answerCapTrimmedFiles: d.answerCapTrimmedFiles ?? 0,
+    answerCapTrimmedLines: d.answerCapTrimmedLines ?? 0,
+    budgetCutLines: d.budgetCutLines ?? 0, budgetDroppedGroups: d.budgetDroppedGroups ?? 0,
+  };
+}
+// ---------------------------------------------------------------------------
 // Extension
 // ---------------------------------------------------------------------------
 
@@ -5199,7 +5146,7 @@ export default function (pi: ExtensionAPI) {
     promptSnippet:
       "File search on this machine: Everything index — instant, machine-wide.",
     promptGuidelines: [
-      "File search: use everything_search for any file-by-name/path/extension question — instant, machine-wide — including 'all X under folder Y' globs (ancestor:/path:, !path:node_modules to skip deps). find/ls only inside the repo: they walk disk and drown in node_modules. Content search with a name/path/type/date clue: use everything_grep (Everything picks the files, in-process scan, no walk); plain grep only for content-only search (no scoping clue) or scope:'symbol'",
+      "File search: use everything_search for any file-by-name/path/extension question — instant, machine-wide — including 'all X under folder Y' globs (ancestor:/path:, !path:node_modules to skip deps). find/ls only inside the repo: they walk disk and drown in node_modules. Content search with a name/path/type/date clue: use everything_grep (Everything picks the files, ripgrep scans that explicit list, no walk); plain grep only for content-only search (no scoping clue) or scope:'symbol'",
     ],
     parameters: Type.Object({
       query: Type.String({ description: SEARCH_QUERY_DESCRIPTION }),
@@ -5302,8 +5249,8 @@ export default function (pi: ExtensionAPI) {
             "pattern was valid. es.exe's engine is PCRE-family, verified here on a 5-name fixture: " +
             "`[[:alpha:]]`, `\\p{L}`, `(?i:)`, `(?>…)`, `\\K`, `\\A`, `\\z` and `(?P<name>` each answered 5 " +
             "rows, while `\\k<name>` after a `(?<name>` group answered 0. That is a DIFFERENT grammar from " +
-            "everything_grep's `pattern`, which is JavaScript RegExp - the same string selects rows here and " +
-            "is refused there, or is read as literal letters there.",
+            "everything_grep's `pattern`, which runs through ripgrep's default regex dialect - a different " +
+            "grammar from this one, so the same string can select rows here and be refused or read differently there.",
         }),
       ),
       case_sensitive: Type.Optional(
@@ -5570,30 +5517,25 @@ export default function (pi: ExtensionAPI) {
                   ),
               },
             ],
-            details: {
+            // Round 193 F-193-05: this field is the SIZE account and nothing else - the same sentence the
+            // answer prints beside the byte figure. It used to carry the whole count-refusal body, so a caller
+            // reading it learned about the COUNT while the answer itself printed no size line at all (a call
+            // that never asked for `total_size`). The refusal body stays in the answer text; `countSkippedTerm`
+            // is what marks this branch.
+            // The public `details` key stays the TERM STRING it has always been (round 66: two suite cases
+            // that read it caught the moment it became an object); the union shape is in the prose.
+            details: searchDetails({
               query,
               esQuery: prep.esQuery,
-              total: null as number | null,
-              shown: 0,
+              total: null,
               offset,
-              withDetails: false,
               columns: extraCols,
-              totalSizeBytes: null as number | null,
-              // Round 193 F-193-05: this field is the SIZE account and nothing else - the same sentence the
-              // answer prints beside the byte figure. It used to carry the whole count-refusal body, so a caller
-              // reading it learned about the COUNT while the answer itself printed no size line at all (a call
-              // that never asked for `total_size`). The refusal body stays in the answer text; `countSkippedTerm`
-              // is what marks this branch.
               totalSizeNote: asked.totalSize
                 ? "no -get-total-size call was made either, for the same reason as the count"
                 : "no -get-total-size call was made",
-              csvFallback: false,
-              truncated: false,
               countOnlyIgnored: skippedIgnored,
-              // The public `details` key stays the TERM STRING it has always been (round 66: two suite cases
-              // that read it caught the moment it became an object); the union shape is in the prose.
               countSkippedTerm: dead?.term ?? null,
-            },
+            }),
           };
         }
         // The byte total is summed from the sizes the index already holds, so its cost does not depend on how many
@@ -5668,21 +5610,16 @@ export default function (pi: ExtensionAPI) {
                 ),
             },
           ],
-          details: {
+          details: searchDetails({
             query,
-                        esQuery: prep.esQuery,
+            esQuery: prep.esQuery,
             total: n,
-            shown: 0,
             offset,
-            withDetails: false,
             columns: extraCols,
             totalSizeBytes: size.bytes,
             totalSizeNote: size.note,
-            countSkippedTerm: null as string | null,
-            csvFallback: false,
-            truncated: false,
             countOnlyIgnored: ignored,
-          },
+          }),
         };
       }
 
@@ -5956,26 +5893,22 @@ export default function (pi: ExtensionAPI) {
             + `(${rowsKept} of ${Math.max(0, trunc.totalLines - structural)} rows) — refine the query, `
             + "drop columns/details, or lower the limit]"
         : trunc.content) + notes;
-      return {
-        content: [{ type: "text", text: outText }],
-        details: {
-          query,
-                    esQuery: prep.esQuery,
-          total,
-          shown: trunc.truncated ? rowsKept : lines.length,
-          offset,
-          withDetails: detailsMode,
-          columns: extraCols,
-          totalSizeBytes: totalBytes,
-          totalSizeNote: list.totalSizeNote,
-          countSkippedTerm: list.countSkippedTerm?.term ?? null,
-          csvFallback: list.csvFallback,
-          truncated: trunc.truncated,
-          // Same key as the count_only answer's, empty here, so a caller can read it on every
-          // everything_search response instead of guessing which shape ran.
-          countOnlyIgnored: [],
-        },
-      };
+      // Same key as the count_only answer's, empty here, so a caller can read it on every
+      // everything_search response instead of guessing which shape ran.
+      return textAnswer(outText, searchDetails({
+        query,
+        esQuery: prep.esQuery,
+        total,
+        offset,
+        columns: extraCols,
+        shown: trunc.truncated ? rowsKept : lines.length,
+        withDetails: detailsMode,
+        totalSizeBytes: totalBytes,
+        totalSizeNote: list.totalSizeNote,
+        countSkippedTerm: list.countSkippedTerm?.term ?? null,
+        csvFallback: list.csvFallback,
+        truncated: trunc.truncated,
+      }));
     },
   });
   // ---- everything_grep ------------------------------------------------------
@@ -5986,7 +5919,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Content search without the directory walk: candidate files selected instantly " +
       "from the Everything index via `query` (name/path/extension/size/date filters), " +
-      "then scanned in-process. Output is byte-compatible with the grep tool " +
+      "then scanned by ripgrep (rg >= 16) over that explicit file list via stdin. Output is byte-compatible with the grep tool " +
       "(LINE:HASH anchors, same headers, summary mode, truncation markers - the row shape, the anchor hash " +
       "and the 500-char cut were checked byte for byte against pi's grep; two divergences are deliberate: a " +
       "row names its file relative to the CALLER'S cwd (absolute when the file sits outside it) where pi " +
@@ -6002,32 +5935,21 @@ export default function (pi: ExtensionAPI) {
     promptSnippet:
       "Content search over an Everything-index file list — instant, no walk, grep-compatible output.",
     promptGuidelines: [
-      "Content search with a name/path/type/date clue: use everything_grep (Everything picks the files, in-process scan, no walk).",
+      "Content search with a name/path/type/date clue: use everything_grep (Everything picks the files, ripgrep scans that explicit list, no walk).",
       "Plain grep: only for content-only search (no scoping clue) or scope:'symbol'.",
     ],
     parameters: Type.Object({
       pattern: Type.String({
         description:
-          "Pattern to find in file contents. JavaScript RegExp by default, applied to ONE " +
-          "LINE at a time (so ^ and $ are line bounds); pass literal=true to match the text " +
-          "exactly. Not ripgrep syntax, and each ripgrep-ism below is REFUSED rather than answered as " +
-          "letters: (?i) (use ignoreCase), [[:alpha:]] (use [A-Za-z]), and the anchors \\A, \\z, \\Z, " +
-          "\\G - patterns apply to ONE LINE at a time, so ^ and $ are the only anchors. \\p{L} works - " +
-          "Unicode mode turns on by itself. Lookaround ((?=…), (?<!…)) and backreferences (\\1, " +
-          "\\k<name> after its (?<name>…) group) DO work here — pi's builtin grep (ripgrep) refuses " +
-          "both. Also refused, for the same reason: " +
-          "\\b{start}, \\B{end}, \\N{…}, \\Q…\\E, an \\k<name> whose group is missing, a bare \\pL/\\P " +
-          "with no brace, [a-b--c] " +
-          "set difference. `\\u{41}` switches Unicode mode on and answers the character, as ripgrep " +
-          "does; `\\x{41}` has no JavaScript spelling at all and is refused. Unicode mode is never a " +
-          "flag you pass here - it is ours, and a rejection it causes now says so. This engine is NOT " +
-          "everything_search's: that tool's `regex:true` hands the pattern to es.exe, whose grammar is " +
-          "PCRE-family, so `[[:alpha:]]`, `\\p{L}`, `(?i:)`, `(?>…)`, `\\K`, `\\A` and `\\z` SELECT rows " +
-          "there and are refused or read as literal letters here. " +
-          "Nested repeating quantifiers ((a+)+, (a*)*, (a+){2,}) are refused before compile because " +
-          "JavaScript RegExp has no backtracking timeout; an ambiguous alternation such as (a|aa)+ is " +
-          "not structurally caught, so avoid it. " +
-          `A pattern longer than ${MAX_PARAM_BYTES.toLocaleString("en-US")} bytes is refused: this tool never spawns with it, but ` +
+          "Pattern to find in file contents. ripgrep's default regex dialect (rg >= 16), applied " +
+          "to ONE line at a time (so ^ and $ are line bounds); pass literal=true to match the text " +
+          "exactly. `-i` is set by ignoreCase; inline `(?i)`/`(?s)`/`(?m)` flags are ripgrep syntax. " +
+          "Lookaround and backreferences are NOT part of this dialect (unlike JavaScript RegExp); " +
+          "`[[:alpha:]]`, `\\p{L}` and `\\p{Script=Greek}` work, and a bad pattern is refused by rg " +
+          "before any file is searched. PCRE2 is deliberately not enabled. This engine is NOT " +
+          "everything_search's regex engine: that tool's `regex:true` hands the pattern to es.exe, " +
+          "whose grammar is PCRE-family. " +
+          `A pattern longer than ${MAX_PARAM_BYTES.toLocaleString("en-US")} bytes is refused before any rg spawn: ` +
           "every refusal echoes it back verbatim, and a regular expression that long is a mistake, not a search.",
       }),
       query: Type.Optional(
@@ -6119,57 +6041,9 @@ export default function (pi: ExtensionAPI) {
           `tool and ${one ? "was" : "were"} ignored - everything_search has them. No sort is sent to es.exe, so the ` +
           "scan runs in Everything's own name order and a truncated answer covers the FIRST files of that order.]";
       };
-      let re: RegExp;
-      if (!literal) {
-        const dialect = patternDialectReject(pattern);
-        if (dialect) throw new Error(dialect);
-        const redos = patternRedosReject(pattern);
-        if (redos) throw new Error(redos);
-      }
-      const flags =
-        (ignoreCaseOn ? "i" : "") +
-        (!literal && patternNeedsUnicode(pattern) ? "u" : "");
-      try {
-        re = new RegExp(
-          literal ? escapeForRegex(pattern) : pattern,
-          flags,
-        );
-      } catch (err) {
-        const why = err instanceof Error ? err.message : String(err);
-        // \p{Greek} is ripgrep's lone-script spelling and JavaScript rejects it
-        // (measured, node 24: "Invalid property name"), while \p{Script=Greek} and
-        // \p{Lu} compile. The engine's own message never says which form it wants.
-        const loneScript =
-          /Invalid property name/.test(why) && /\\p\{[^{}=]*\}/.test(pattern);
-        // ripgrep accepts possessive quantifiers and (mostly) atomic groups; JavaScript rejects
-        // both with a message that does not name the construct (measured node 24: "Nothing to
-        // repeat" for a*+, "Invalid group" for (?>a*). ripgrep 15.1: a*+ answers, (?>a*) refuses.
-        const quantifier =
-          (/Nothing to repeat/.test(why) && /[*+?]\+|\)\+/.test(pattern)) ||
-          (/Invalid group/.test(why) && pattern.includes("(?>"));
-        throw new Error(
-          `Invalid pattern: ${pattern} — ${why}` +
-            (literal
-              ? ""
-              : " — patterns are JavaScript RegExp, not ripgrep: there is no (?i) flag (use " +
-                "ignoreCase), no [[:alpha:]] class (use [A-Za-z]); pass literal=true to search " +
-                "this text exactly" +
-                (loneScript
-                  ? "; and a Unicode class wants the property form \\p{Script=Greek}, not the lone " +
-                    "script name \\p{Greek}"
-                  : "") +
-                (quantifier
-                  ? "; and a possessive (a*+) or atomic ((?>a*)) quantifier has no JavaScript spelling " +
-                    "at all - drop the trailing + or the ?>"
-                  : "") +
-                (unicodeFlagIsOurs(pattern, flags)
-                  ? "; and Unicode mode is ON here because this pattern holds \\p{...} or \\u{...} " +
-                    "(that is what makes \\p{L} a letter class and \\u{41} the letter A) - the same " +
-                    "pattern compiles WITHOUT that flag, so the escape the engine rejected is one " +
-                    "Unicode mode disallows: write it without the backslash, or as [\\-] inside a class"
-                  : "")),
-        );
-      }
+      requireRipgrep();
+      if (!literal) validateRipgrepPattern(pattern);
+      if (signal?.aborted) throw new Error("everything_grep was cancelled");
 
       // Clamped like everything_search: an unbounded limit only enlarges the marker's
       // digit count (the scan stops on the output budget regardless), and the fixed
@@ -6506,27 +6380,12 @@ export default function (pi: ExtensionAPI) {
           // asserted that zero - the false zero this project hunts, on the channel a model does not see. The
           // field is the count call's reply, so it is null exactly when that call was never asked or did not
           // answer, which is the fact the note beside it names and the README's identity discounts.
-          details: {
+          details: grepDetails({
             pattern,
             query: userQuery === "" ? null : userQuery,
             esQuery: candidateList.esQuery,
             candidatesTotal: candidateList.total,
-            candidatesScanned: 0,
-            candidatesNotScanned: 0,
-            matches: 0,
-            files: 0,
-            skippedBinary: 0,
-            skippedMissing: 0,
-            skippedUnreadable: 0,
-            skippedDir: 0,
-            skippedBig: 0,
-            perFileCapApplied: false,
-            budgetStopped: false,
-            answerCapTrimmedFiles: 0,
-            answerCapTrimmedLines: 0,
-            budgetCutLines: 0,
-            budgetDroppedGroups: 0,
-          },
+          }),
         };
       }
 
@@ -6651,48 +6510,24 @@ export default function (pi: ExtensionAPI) {
       // per file at render time. README design decision 6; a round-6 review filed this as
       // a defect and the decision was reaffirmed (2026-11-04) - do not "fix" it back.
       let runningMatches = 0;
-      // CANCELLATION: this loop is SYNCHRONOUS, so an AbortSignal cannot flip while it runs - a per-file
-      // `signal?.aborted` check here would be dead code, because nothing can set the flag until this block
-      // yields, and it never does. The signal is honoured at the one real boundary instead: `runEs` refuses to
-      // spawn the candidate fetch when the signal is already aborted and kills the child when it aborts later
-      // (suite case 112 pins that). What bounds an un-cancelled scan are this loop's own caps - 2,000 files,
-      // 2 MiB each, the 20 KB output budget (6-30 s worst legal, round 79's measurement).
+      // Each candidate runs one rg process in Everything order, so a limit or
+      // budget stop leaves later candidates unopened and the accounting stays exact.
       for (let i = 0; i < files.length && !stop; i++) {
         const f = files[i];
-        // Size gate BEFORE the read: MAX_GREP_FILE_BYTES must keep an oversized
-        // file out of memory, not merely out of the scan.
+        let fileSize = 0;
         try {
           const st = statSync(f.abs);
-          // A directory is not a searchable file. Everything's index contains folders, and
-          // readFileSync on one throws EISDIR, which used to land in the could-not-be-read bucket
-          // and tell the agent the wrong reason (measured 2026-11-04: the folder
-          // everything-search/settings-screenshots was reported as locked or access denied). pi's
-          // grep is never handed a directory, so folders are skipped here without a note.
           if (st.isDirectory()) {
             f.status = "dir";
             continue;
           }
-          // Size gate BEFORE the read: MAX_GREP_FILE_BYTES must keep an oversized
-          // file out of memory, not merely out of the scan.
           if (st.size > MAX_GREP_FILE_BYTES) {
             f.status = "big";
             skippedBig++;
             continue;
           }
+          fileSize = st.size;
         } catch (statErr) {
-          // statSync itself failed - but this catch sees THREE shapes, because statSync follows links: an
-          // index row whose path is really gone, and a LINK row whose TARGET is gone. lstatSync does not
-          // follow the link, so it tells them apart. Measured 2026-11-05 on the suite's own fixture:
-          // Everything holds `linkcorpus\deadlink` as a DIRECTORY row (`attributes:d` matches it, its
-          // attribute letters render `DLI`) while statSync answers ENOENT and lstatSync answers a
-          // symbolic link of 45 bytes. Without the second look the row landed in `missing`, so the skip
-          // note called a FOLDER row "1 candidate file NOT searched - indexed but no longer on disk":
-          // the same wrong-reason class as the EISDIR case above, and flatly against this tool's own
-          // rule that FOLDERS never appear in that note. A link to a FILE would take this branch too and
-          // is never opened either; an unprivileged file symlink is EPERM here (round 90), so only
-          // folder links are measurable on this box. What the second look cannot settle is settled below
-          // by the error code the stat call actually returned, never by the assumption that a failed
-          // stat means a missing file.
           let linkRow = false;
           try {
             const lst = lstatSync(f.abs);
@@ -6702,14 +6537,6 @@ export default function (pi: ExtensionAPI) {
             f.status = "dir";
             continue;
           }
-          // A row lstat cannot see is stale ONLY if the OS said it is not there. Measured 2026-11-06 on
-          // C:\Windows\System32\config: statSync AND lstatSync both answer EPERM across that protected
-          // tree, and 230 rows there - `_Channels` among them, a directory whose own children are still
-          // indexed - were reported as "indexed but no longer on disk", an existence claim the OS never
-          // made. ENOENT is the stale shape; any other code is a read this OS refused, which is exactly
-          // what `unreadable` and the note's "(locked or access denied)" mean. A row whose stat is refused
-          // has no type known to this tool, so it is also the one shape that can put a folder row in the
-          // note - the skip-note bullet and decision 9 carry that exception.
           const statCode = (statErr as NodeJS.ErrnoException)?.code;
           if (statCode && statCode !== "ENOENT") {
             f.status = "unreadable";
@@ -6719,82 +6546,46 @@ export default function (pi: ExtensionAPI) {
           skippedMissing++;
           continue;
         }
-        let buf: Buffer;
-        try {
-          buf = readFileSync(f.abs);
-        } catch (readErr) {
-          // Two shapes share this catch, and the skip note must not conflate them. A file that
-          // was present for the statSync a moment ago and is ENOENT here was DELETED inside this
-          // loop (measured 2026-11-06: 18 and 17 candidates in one scan each, with a deleter
-          // running concurrently): it belongs with the stale index rows, because "locked or access
-          // denied" is a reason it never had. Anything else - an exclusive handle, a permission
-          // denial - is genuinely unreadable, and we keep scanning the rest (pi's grep aborts the
-          // whole root here).
-          if ((readErr as NodeJS.ErrnoException)?.code === "ENOENT") {
-            f.status = "missing";
-            skippedMissing++;
-            continue;
-          }
+        const scan = await runRipgrepFile(f.abs, {
+          pattern,
+          literal,
+          ignoreCase: ignoreCaseOn,
+          context,
+          maxCount: effectiveLimit - totalMatches,
+          fileSize,
+          summaryMode,
+          signal,
+        });
+        if (scan.status === "missing") {
+          f.status = "missing";
+          skippedMissing++;
+          continue;
+        }
+        if (scan.status === "unreadable") {
           f.status = "unreadable";
           continue;
         }
-        // Text-vs-binary and decoding follow pi's SCAN engine (NUL-based, UTF-16 BOM
-        // honoured, invalid UTF-8 tolerated as replacement chars), not pi's single-target
-        // warning rule - see decodeForScan in grep-core.ts for the measurements. Using the
-        // warning rule here instead silently skipped 4 of 8 encodings pi finds (round 9 R-1/R-2).
-        const dec = decodeForScan(buf);
-        if (dec.kind === "binary") {
+        if (scan.status === "binary") {
           f.status = "binary";
           skippedBinary++;
           continue;
         }
-        const lines = dec.text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
-        // A summary grep never renders (renderFile returns at its first line), so NOTHING ever reads a summary
-        // call's stored lines - and because a summary call renders no bytes, the output budget that normally stops
-        // the scan never fills, so every matching candidate's full content stayed live to the end of the call with
-        // no bound but the 2,000-file cap. Store content only when there is a renderer that will use it.
-        f.lines = summaryMode ? [] : lines;
         f.status = "ok";
-        f.transcoded = dec.transcoded;
-        for (let li = 0; li < lines.length; li++) {
-          if (re.test(lines[li])) {
-            f.matches.push(li + 1);
-            totalMatches++;
-            if (totalMatches >= effectiveLimit) {
-              stop = true;
-              break;
-            }
-          }
-        }
+        f.transcoded = scan.transcoded;
+        f.matches = scan.matches;
+        f.lines = summaryMode ? [] : scan.lines;
+        totalMatches += f.matches.length;
+        if (totalMatches >= effectiveLimit) stop = true;
         if (f.matches.length > 0) {
-          const applyCap =
-            runningMatches + f.matches.length > GREP_TRUNCATION_THRESHOLD;
-          // Summary mode runs none of that machinery: `renderFile` returns at its first line there and
-          // `f.lines` is left empty, so a crossed running-total line drops nothing. The flag therefore
-          // belongs to the grouped render only - the same reason a trimmed summary reports no dropped
-          // groups and no cut lines (case 50). Without `!summaryMode` every summary answer past the
-          // threshold claimed a cap it never applied.
+          const applyCap = runningMatches + f.matches.length > GREP_TRUNCATION_THRESHOLD;
           if (applyCap && !summaryMode) perFileCapApplied = true;
           if (renderFile(f, applyCap)) {
             stop = true;
             budgetStopped = true;
           }
           runningMatches += f.matches.length;
-          // Round 79: renderFile has already taken every line it wants out of this file (it reads `f.lines` once,
-          // through renderGrepGroupEntries), and nothing after this loop reads it - the post-loop accounting uses
-          // `f.status` only. Release it here exactly as the no-match branch below does, so the call's peak is ONE
-          // file's content instead of every matching file's. Measured before this line existed: 100 x 2 MiB text
-          // files that all match cost 709 MiB of live heap for 200 MiB of content, and a --max-old-space-size of
-          // 200 or 400 MiB died with `Reached heap limit` on that shape while the same corpus with no match passed
-          // at 56 MiB.
-          f.lines = [];
-        } else {
-          // renderFile() only ever runs for a file with matches, so a
-          // non-matching candidate's retained lines are dead weight. Release them:
-          // without this every candidate file's full content is held for the
-          // whole call, however long the scan runs.
-          f.lines = [];
         }
+        f.lines = [];
       }
 
       // Single binary candidate → explain the silence (grep skips binaries).
@@ -6826,27 +6617,13 @@ export default function (pi: ExtensionAPI) {
           // reply wherever it runs, so this carries that reply rather than the one row the answer names - on a
           // scope whose count was never asked (a priced walk) the honest field is null, and the identity the
           // extension README documents for these buckets is evaluable only when that field is not null.
-          details: {
+          details: grepDetails({
             pattern,
             query: userQuery === "" ? null : userQuery,
             esQuery: candidateList.esQuery,
             candidatesTotal: candidateList.total,
-            candidatesScanned: 0,
-            candidatesNotScanned: 0,
-            matches: 0,
-            files: 0,
             skippedBinary: 1,
-            skippedMissing: 0,
-            skippedUnreadable: 0,
-            skippedDir: 0,
-            skippedBig: 0,
-            perFileCapApplied: false,
-            budgetStopped: false,
-            answerCapTrimmedFiles: 0,
-            answerCapTrimmedLines: 0,
-            budgetCutLines: 0,
-            budgetDroppedGroups: 0,
-          },
+          }),
         };
       }
 
@@ -7174,33 +6951,30 @@ export default function (pi: ExtensionAPI) {
         // details.budgetStopped claim a marker this answer never printed.
       }
 
-      return {
-        content: [{ type: "text", text }],
-        details: {
-          pattern,
-          query: userQuery === "" ? null : userQuery,
-          esQuery: candidateList.esQuery,
-          candidatesTotal: candidateList.total,
-          candidatesScanned: files.filter((f) => f.status === "ok").length,
-          candidatesNotScanned: files.filter((f) => f.status === "unscanned").length,
-          matches: totalMatches,
-          files: fileCount,
-          skippedBinary,
-          skippedMissing,
-          skippedUnreadable: files.filter((f) => f.status === "unreadable").length,
-          skippedDir: files.filter((f) => f.status === "dir").length,
-          skippedBig,
-          perFileCapApplied,
-          budgetStopped,
-          // What the answer-cap trim removed, so a trimmed answer is diagnosable without re-running it.
-          answerCapTrimmedFiles: trimmedFiles,
-          answerCapTrimmedLines: trimmedLines,
-          // Bytes-of-output accounting, so a truncated answer reconciles without re-running it:
-          // lines cut inside a group that IS printed, and whole groups dropped for lack of room.
-          budgetCutLines,
-          budgetDroppedGroups,
-        },
-      };
+      // What the answer-cap trim removed, so a trimmed answer is diagnosable without re-running it.
+      // Bytes-of-output accounting, so a truncated answer reconciles without re-running it:
+      // lines cut inside a group that IS printed, and whole groups dropped for lack of room.
+      return textAnswer(text, grepDetails({
+        pattern,
+        query: userQuery === "" ? null : userQuery,
+        esQuery: candidateList.esQuery,
+        candidatesTotal: candidateList.total,
+        candidatesScanned: files.filter((f) => f.status === "ok").length,
+        candidatesNotScanned: files.filter((f) => f.status === "unscanned").length,
+        matches: totalMatches,
+        files: fileCount,
+        skippedBinary,
+        skippedMissing,
+        skippedUnreadable: files.filter((f) => f.status === "unreadable").length,
+        skippedDir: files.filter((f) => f.status === "dir").length,
+        skippedBig,
+        perFileCapApplied,
+        budgetStopped,
+        answerCapTrimmedFiles: trimmedFiles,
+        answerCapTrimmedLines: trimmedLines,
+        budgetCutLines,
+        budgetDroppedGroups,
+      }));
     },
   });
   // ---- everything_folder_size ---------------------------------------------
@@ -7575,25 +7349,18 @@ export default function (pi: ExtensionAPI) {
         }
         if (signal?.aborted) throw cancellationError();
       }
-      return {
-        content: [
-          {
-            type: "text",
-            text:
-              `${target}: ${fmtBytes(n)} (${n.toLocaleString("en-US")} bytes, recursive, from index)` +
-              zeroLinkNote +
-              linkNote +
-              trimmedNameNote,
-          },
-        ],
-        details: {
-          path: target,
-          sizeBytes: n,
-          linkTarget,
-          linkTargetSizeBytes,
-          linkDeadTarget: linkTargetMissing,
-        },
-      };
+      const sizeText =
+        `${target}: ${fmtBytes(n)} (${n.toLocaleString("en-US")} bytes, recursive, from index)` +
+        zeroLinkNote +
+        linkNote +
+        trimmedNameNote;
+      return textAnswer(sizeText, {
+        path: target,
+        sizeBytes: n,
+        linkTarget,
+        linkTargetSizeBytes,
+        linkDeadTarget: linkTargetMissing,
+      });
     },
   });
 
@@ -7631,10 +7398,7 @@ export default function (pi: ExtensionAPI) {
           "`ext:doc`; `last-author` 6/8 `ext:doc`, 8/11 `ext:xls`, 5/5 `ext:ppt`; `slide-count` " +
           "5/5 `ext:ppt`."
         : "";
-      return {
-        content: [{ type: "text", text: SYNTAX_REF + extra }],
-        details: { length: SYNTAX_REF.length + extra.length },
-      };
+      return textAnswer(SYNTAX_REF + extra, { length: SYNTAX_REF.length + extra.length });
     },
   });
 
@@ -7670,10 +7434,7 @@ export default function (pi: ExtensionAPI) {
       if (flagParam("force", params.force)) { health = null; healthInFlight = null; }
       void signal; // health check uses its own short timeouts
       const h = await checkHealth();
-      return {
-        content: [{ type: "text", text: statusReport(h) }],
-        details: h,
-      };
+      return textAnswer(statusReport(h), h);
     },
   });
 }
