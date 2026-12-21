@@ -71,6 +71,17 @@ folder:
 ```
 ~/.pi/agent/extensions/everything-search/
 ├── index.ts
+├── shared.ts
+├── params.ts
+├── query-ir.ts
+├── query-analysis.ts
+├── notes.ts
+├── es-list.ts
+├── grep-tool.ts
+├── search-tool.ts
+├── folder-tool.ts
+├── syntax-tool.ts
+├── status-tool.ts
 ├── grep-core.ts
 ├── syntax.md
 └── README.md
@@ -88,13 +99,13 @@ Auto-discovered (`~/.pi/agent/extensions/*/index.ts`); hot-reloadable with `/rel
 - **Details**: `-full-path-and-name -size -date-modified -date-format 1 -no-header -export-tsv` gives `path<TAB>size-bytes<TAB>ISO-date`.
 - **1.4 fallback**: `-export-tsv` is unknown to es.exe from the Everything 1.4 era (exit code 6). Details mode then retries with `-export-csv` (also UTF-8) and converts quoted CSV lines to tab shape, so the extension works with both 1.4-era and 1.5-era es.exe.
 - **Total size**: `-get-total-size` is summed from the index and cheap at every scale measured here (39-48 ms, up to a whole index). It covers FILE rows only and the answer's own line names that population, because a folder row is a row that contributes no bytes. The 1.5 beta returns 2⁶⁴−1 for zero-result queries; that sentinel means 0 bytes only when the count is 0 or unknown.
-- **Property columns**: `-add-columns` accepts 55 verified property names, allow-listed in `index.ts` — an unknown name is refused before es.exe is spawned (es.exe itself answers `Error 4: Unknown column`). The `columns` parameter description names all 55 with the measured claims (which file kind fills one, how densely, what a blank means); the section below is the same contract written for a reader, and the two move together.
+- **Property columns**: `-add-columns` accepts 55 verified property names, allow-listed in `shared.ts` — an unknown name is refused before es.exe is spawned (es.exe itself answers `Error 4: Unknown column`). The `columns` parameter description names all 55 with the measured claims (which file kind fills one, how densely, what a blank means); the section below is the same contract written for a reader, and the two move together.
   `syntax.md` omits the list so agents do not request useless columns, and `everything_syntax` with `include_columns: true` returns it on demand.
   Extra columns imply details mode, and a shell-property column costs about 0.7-1.3 ms per row FETCHED, so ask for few on a large `limit`.
 - **Inert and dead 1.5 search functions**: `dupe-min:`, `dupe-max:`, `dupe-count:`, `dupe-from:` and `max-threads:` parse but remove NOTHING, so the answer comes back unfiltered. `to-number:`, `to-integer:`, `hex:`, `si:`, `size-on-disk:` and entity-OR return 0.
   `child-count:`, `child-file-count:` and `descendant-count:` are FOLDER-valued: a files-only partner is an empty intersection, not a dead term. `depth:`, `parent-count:`, `count:`, `unique:`, `distinct:`, `len:`, `to-string:` and `&sp:` all WORK. `syntax.md` carries the class table.
 - **Multi-term AND contract**: `es.exe` treats each command-line argument as ONE search, and separate terms are ANDed whether they arrive as separate arguments or inside one argument — everything inside one argument still reaches Everything's own query parser, and its clauses AND just like separate arguments. A literal phrase needs quotes INSIDE the argument.
-  `splitQueryTerms()` in index.ts splits terms one per argument (double quotes group a term and are kept in it) and rewrites nothing. Every query term sits behind `--`, because es.exe parses an argument starting with `-` as a switch.
+  `splitQueryTerms()` in query-ir.ts splits terms one per argument (double quotes group a term and are kept in it) and rewrites nothing. Every query term sits behind `--`, because es.exe parses an argument starting with `-` as a switch.
 - **`-argv` and quoted values**: a search function reads its value up to the next space, so `ancestor:C:\Program Files` scopes to a folder named `Program` — that zero is real. Quoting is the only way to carry the space, and es.exe's own parser mishandles a caller-supplied escaped quote ([voidtools/ES issue #7](https://github.com/voidtools/ES/issues/7)); `-argv` switches it to native command-line parsing. `runEs` prepends it to every call except the version probe, gated on a memoized probe.
   Write a quoted path with NO trailing backslash: exactly one `\` before a closing quote is dropped.
 - **Index freshness**: `everything_status` checks the newest file `date-modified` present in the index (not `date-recently-changed`, which is unreliable post-rebuild). If nothing has been modified in 24h it warns the index *may* be stale (USN monitoring off) — on the reference install USN live updates were verified working (2026-09-09) after a forced rebuild (new files indexed within seconds).
