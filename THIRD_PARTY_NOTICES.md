@@ -7,8 +7,10 @@ scanner for `everything_grep`:
 
 - `bin/win32-x64/rg.exe` — `ripgrep-16.0.0-x86_64-pc-windows-msvc.zip`
   SHA-256: `f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931`
+  extracted `rg.exe` SHA-256: `a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64`
 - `bin/win32-arm64/rg.exe` — `ripgrep-16.0.0-aarch64-pc-windows-msvc.zip`
   SHA-256: `3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a`
+  extracted `rg.exe` SHA-256: `ce4647f65e8b7470eff4915df928d4a1760b5f6ed0a35e24d3b1e28b5db61eb9`
 
 Source: https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0
 
